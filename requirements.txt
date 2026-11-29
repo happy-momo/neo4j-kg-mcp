@@ -1,0 +1,11 @@
+# Neo4j-Graph-MCP 依赖
+mcp>=1.2.0            # MCP 官方 SDK（含 FastMCP）
+neo4j>=5.13.0
+pypdf>=4.0.0
+python-docx>=0.8.11
+pandas>=2.0.0
+openpyxl>=3.1.0
+pyyaml>=6.0.1
+
+# 开发/测试
+pytest>=7.0

@@ -1,0 +1,394 @@
+"""
+Neo4j-Graph-MCP Server 入口
+
+8 个 tools，全部为 Agent 显式调用的显式接口：
+- configure_neo4j       连接配置（env 已配置时可选）
+- list_schema_templates 内置 Schema 模板
+- validate_schema       Schema 校验（错误清单回流供 Agent 迭代）
+- start_extraction      开始抽取：解析分块，返回第一块 + 抽取指令
+- submit_triples        提交三元组：校验（拒绝原因回流）→ 写入 → 返回下一块
+- get_job_status        任务进度
+- resume_extraction     断点续传
+- query_graph           只读 Cypher 查询（白名单）
+
+启动方式：
+    python -m kg_mcp.server              # stdio（Claude Code / Cursor）
+    python -m kg_mcp.server --http       # Streamable HTTP（WorkBuddy / Dify 等平台）
+"""
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+# 保证以 `python -m kg_mcp.server` 或脚本方式运行时包可导入
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from mcp.server.fastmcp import FastMCP
+
+from kg_mcp.settings import Neo4jTarget, get_env_neo4j_target
+from kg_mcp.schema_manager import (
+    SCHEMA_TEMPLATES,
+    SchemaValidationError,
+    get_template_yaml,
+    parse_and_validate_schema,
+    validate_triples,
+)
+from kg_mcp.doc_loader import load_and_chunk
+from kg_mcp.cypher import generate_batch_queries
+from kg_mcp.graph_store import graph_store
+from kg_mcp.extraction_store import extraction_store
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logger = logging.getLogger("kg_mcp")
+
+mcp = FastMCP(
+    "neo4j-kg-mcp",
+    instructions=(
+        "知识图谱抽取服务器（不含 LLM）。典型流程：\n"
+        "1. 若尚未配置 Neo4j（configure_neo4j 或环境变量），先配置连接；\n"
+        "2. list_schema_templates 查看模板 / 起草 YAML，用 validate_schema 校验迭代；\n"
+        "3. start_extraction 开始任务，按返回的 chunk_text 抽取三元组；\n"
+        "4. submit_triples 提交三元组，根据 rejected 原因修正，循环至完成；\n"
+        "5. get_job_status 汇总，query_graph 验证入库结果。\n"
+        "中断后用 resume_extraction 续传，不会重复录入。"
+    ),
+)
+
+
+# ==================== 辅助 ====================
+
+def _ensure_graph_configured() -> Optional[str]:
+    """确保 Neo4j 已配置；env 有配置但 store 未连接时自动连接"""
+    if graph_store.is_configured():
+        return None
+    env_target = get_env_neo4j_target()
+    if env_target:
+        ok, msg = graph_store.configure(env_target)
+        if ok:
+            return None
+        return f"环境变量中的 Neo4j 配置连接失败: {msg}"
+    return (
+        "Neo4j 未配置。请调用 configure_neo4j，"
+        "或在 MCP Server 环境变量中设置 NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD"
+    )
+
+
+def _resolve_schema(schema) -> tuple:
+    """解析 schema 参数（YAML 字符串或模板名）。返回 (Schema, 错误信息)"""
+    if isinstance(schema, dict):
+        template = schema.get("template")
+        if not template:
+            return None, "schema 对象只支持 {\"template\": \"模板名\"}，YAML 请直接传字符串"
+        yaml_text = get_template_yaml(template)
+        if yaml_text is None:
+            return None, (
+                f"未知模板: {template!r}。可用模板: {list(SCHEMA_TEMPLATES.keys())}"
+            )
+        schema_yaml = yaml_text
+    elif isinstance(schema, str):
+        schema_yaml = schema
+    else:
+        return None, "schema 必须是 YAML 字符串或 {\"template\": ...}"
+
+    try:
+        return parse_and_validate_schema(schema_yaml), None
+    except SchemaValidationError as e:
+        return None, "Schema 校验失败:\n" + "\n".join(f"- {err}" for err in e.errors)
+
+
+def _build_extraction_instructions(schema) -> str:
+    """给 Agent 的抽取指令模板"""
+    return (
+        "请从下面的文本块中抽取符合 Schema 的知识三元组。\n"
+        "要求：\n"
+        "1. 只使用 Schema 中定义的实体类型、关系类型和属性名；\n"
+        "2. 严格遵守关系端点约束（head/tail 类型必须匹配）；\n"
+        "3. 禁止推测和创造文本中不存在的信息；\n"
+        "4. 实体名称使用文本中的原始表述；\n"
+        "5. 本块没有符合条件的内容时，返回空数组 []。\n\n"
+        "输出 JSON 数组，每条格式：\n"
+        '{"head": "实体名", "head_type": "类型", "head_properties": {"属性": "值"},\n'
+        '  "relation": "关系", "tail": "实体名", "tail_type": "类型", "tail_properties": {}}\n\n'
+        "Schema 约束:\n" + schema.to_constraints_text()
+    )
+
+
+def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
+    """组装返回给 Agent 的下一块信息；已完成返回 None"""
+    if chunk_index is None or chunk_index >= job.total_chunks:
+        return None
+    return {
+        "chunk_index": chunk_index,
+        "chunk_text": job.chunk_texts[chunk_index],
+        "instructions": _build_extraction_instructions_from_schema_yaml(job.schema_yaml),
+    }
+
+
+def _build_extraction_instructions_from_schema_yaml(schema_yaml: str) -> str:
+    try:
+        schema = parse_and_validate_schema(schema_yaml)
+        return _build_extraction_instructions(schema)
+    except SchemaValidationError:
+        return "（Schema 已变更，请重新调用 validate_schema 确认）"
+
+
+# ==================== 1. 配置 ====================
+
+@mcp.tool()
+def configure_neo4j(uri: str, user: str, password: str) -> str:
+    """配置并测试 Neo4j 连接。环境变量已配置时可不调用。
+
+    Args:
+        uri: Neo4j Bolt URI，如 bolt://localhost:7687
+        user: 用户名
+        password: 密码
+    """
+    ok, msg = graph_store.configure(Neo4jTarget(uri=uri, user=user, password=password))
+    return msg if ok else f"失败: {msg}"
+
+
+# ==================== 2. Schema ====================
+
+@mcp.tool()
+def list_schema_templates() -> str:
+    """列出内置 Schema 模板（含完整 YAML 和适用场景说明）。"""
+    lines = []
+    for name, tpl in SCHEMA_TEMPLATES.items():
+        lines.append(f"### {name}\n{tpl['description']}\n```yaml\n{tpl['yaml']}```")
+    return "\n\n".join(lines)
+
+
+@mcp.tool()
+def validate_schema(schema_yaml: str) -> str:
+    """校验 Schema YAML。返回通过摘要或结构化错误清单（按清单修正后重新提交）。
+
+    Schema 格式: entities（name + properties 列表）+ relationships（head/relation/tail）。
+    """
+    try:
+        schema = parse_and_validate_schema(schema_yaml)
+    except SchemaValidationError as e:
+        return "校验失败，请修正以下问题:\n" + "\n".join(f"- {err}" for err in e.errors)
+
+    rel_lines = [f"  - {rel}: {info['head']} -> {info['tail']}"
+                 for rel, info in schema.relationships.items()]
+    return (
+        f"校验通过。\n实体类型 ({len(schema.entities)}): {schema.entity_names}\n"
+        f"关系 ({len(schema.relationships)}):\n" + "\n".join(rel_lines)
+    )
+
+
+# ==================== 3. 抽取主循环 ====================
+
+@mcp.tool()
+def start_extraction(document: dict, schema, chunk_size: int = 2000) -> str:
+    """开始知识抽取任务：解析文档、按 Schema 分块，返回第一个文本块。
+
+    抽取本身由你（Agent/LLM）完成：读取返回的 chunk_text，产出三元组，
+    调用 submit_triples 提交；返回值会自动带出下一块，循环直到 chunks_remaining 为 0。
+
+    Args:
+        document: {"type": "path", "path": "..."} 本地文件；{"type": "folder", "path": "..."}
+                  批量；或 {"type": "text", "content": "...", "name": "..."} 内联文本
+        schema: YAML 字符串，或 {"template": "模板名"}（先经 validate_schema 校验）
+        chunk_size: 单块最大字符数，默认 2000
+    """
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    schema_obj, err = _resolve_schema(schema)
+    if err:
+        return err
+
+    if not (200 <= chunk_size <= 8000):
+        return "chunk_size 必须在 200-8000 之间"
+
+    chunks, err = load_and_chunk(document, max_chunk_size=chunk_size, min_chunk_size=min(500, chunk_size))
+    if err:
+        return f"文档加载失败: {err}"
+
+    job = extraction_store.create_job(
+        document_name=document.get("name") or document.get("path", "document"),
+        schema=schema_obj,
+        chunk_texts=chunks,
+        chunk_size=chunk_size,
+    )
+
+    import json
+    payload = _next_chunk_payload(job, 0)
+    return json.dumps({
+        "job_id": job.job_id,
+        "total_chunks": job.total_chunks,
+        "document": job.document_name,
+        **payload,
+        "next_step": "抽取 chunk_text 中的三元组，调用 submit_triples(job_id, 0, triples) 提交",
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
+    """提交某块抽取的三元组：校验（非法者拒绝并说明原因）→ 写入 Neo4j → 返回下一块。
+
+    Args:
+        job_id: start_extraction 返回的任务 ID
+        chunk_index: 当前处理的块索引
+        triples: 三元组数组，每条含 head/head_type/head_properties/relation/tail/tail_type/tail_properties；
+                 本块无内容时传 []
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+
+    if chunk_index in job.completed:
+        # 幂等：重复提交直接推进
+        nxt = job.pending_chunks()
+        payload = _next_chunk_payload(job, nxt[0]) if nxt else None
+        return json.dumps({
+            "note": f"块 {chunk_index} 已提交过（MERGE 幂等，未重复录入）",
+            "chunks_remaining": len(nxt),
+            **({"next_chunk": payload} if payload else {"state": "finished"}),
+        }, ensure_ascii=False)
+
+    if not (0 <= chunk_index < job.total_chunks):
+        return f"chunk_index 越界: 0 <= {chunk_index} < {job.total_chunks}"
+
+    if not isinstance(triples, list):
+        return "triples 必须是数组（本块无内容时传 []）"
+
+    # 校验三元组
+    schema_obj = parse_and_validate_schema(job.schema_yaml)
+    validation = validate_triples(triples, schema_obj)
+
+    # 写入 Neo4j（单块事务批）
+    write_errors = []
+    if validation.accepted:
+        for batch in generate_batch_queries(validation.accepted, batch_size=50):
+            ok_count, errs = graph_store.write_triples(batch)
+            write_errors.extend(errs)
+
+    # 记录进度
+    extraction_store.mark_chunk_done(
+        job, chunk_index, validation.accepted_count, len(validation.rejected)
+    )
+
+    # 组装响应
+    response = {
+        "accepted": validation.accepted_count,
+        "rejected": [
+            {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+        ],
+        "write_errors": write_errors,
+    }
+    nxt = job.pending_chunks()
+    response["chunks_remaining"] = len(nxt)
+    if nxt:
+        response["next_chunk"] = _next_chunk_payload(job, nxt[0])
+        response["next_step"] = (
+            "根据 rejected 中的 reason 修正三元组可随下一块重新提交；"
+            f"抽取 next_chunk 后调用 submit_triples(job_id, {nxt[0]}, triples)"
+        )
+    else:
+        response["state"] = "finished"
+        response["summary"] = job.summary()
+
+    return json.dumps(response, ensure_ascii=False)
+
+
+# ==================== 4. 任务管理 ====================
+
+@mcp.tool()
+def get_job_status(job_id: str) -> str:
+    """查询抽取任务进度（已完成块数、三元组数、状态）。"""
+    import json
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+    return json.dumps(job.summary(), ensure_ascii=False)
+
+
+@mcp.tool()
+def resume_extraction(job_id: str) -> str:
+    """断点续传：返回第一个未完成的文本块，继续抽取循环。
+
+    Server 重启后进度仍在，可恢复。已完成的块不会重复录入（MERGE 幂等）。
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+
+    pending = job.pending_chunks()
+    if not pending:
+        return json.dumps({
+            "state": "finished",
+            "summary": job.summary(),
+        }, ensure_ascii=False)
+
+    payload = _next_chunk_payload(job, pending[0])
+    return json.dumps({
+        "job_id": job.job_id,
+        "chunks_remaining": len(pending),
+        **payload,
+        "next_step": f"抽取后调用 submit_triples(job_id, {pending[0]}, triples)",
+    }, ensure_ascii=False)
+
+
+# ==================== 5. 图查询 ====================
+
+@mcp.tool()
+def query_graph(cypher: str, limit: int = 100) -> str:
+    """执行只读 Cypher 查询（验证抽取结果）。
+
+    白名单：仅允许 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头的只读查询，
+    禁止 CREATE/MERGE/DELETE/SET/CALL 等写操作；未写 LIMIT 自动追加。
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    if not (1 <= limit <= 1000):
+        return "limit 必须在 1-1000 之间"
+
+    records, err = graph_store.query_readonly(cypher, limit=limit)
+    if err:
+        return f"查询失败: {err}"
+
+    return json.dumps({"count": len(records), "records": records}, ensure_ascii=False, default=str)
+
+
+# ==================== 启动 ====================
+
+def main():
+    parser = argparse.ArgumentParser(description="Neo4j-Graph-MCP Server")
+    parser.add_argument("--http", action="store_true", help="以 Streamable HTTP 模式运行（默认 stdio）")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址")
+    parser.add_argument("--port", type=int, default=8765, help="HTTP 监听端口")
+    args = parser.parse_args()
+
+    if args.http:
+        logger.info("启动 HTTP transport: %s:%d", args.host, args.port)
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

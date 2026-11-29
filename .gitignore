@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# 运行时数据（Job 进度持久化，含用户文档内容，不入库）
+.data/
+*.log
+
+# 测试与验证脚本（不入库；e2e/隔离脚本含本地 Neo4j 凭据）
+tests/
+scripts/

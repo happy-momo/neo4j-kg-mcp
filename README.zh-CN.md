@@ -1,0 +1,206 @@
+# neo4j-kg-mcp
+
+**Neo4j 知识图谱 MCP 服务器 · 面向 AI Agent** —— 零 LLM 配置，把 PDF、Word、Excel 和纯文本直接变成 Neo4j 知识图谱。
+
+<p align="center">
+  <strong>不内置 LLM，不需要任何 API Key —— 你的 Agent 就是抽取引擎。</strong><br/>
+  一个遵守 <a href="https://modelcontextprotocol.io">Model Context Protocol（MCP）</a> 的服务器，<br/>
+  让 Claude Code、Cursor、WorkBuddy 及任意支持 MCP 的 Agent，<br/>
+  从文档中抽取实体与关系，通过幂等的 <code>MERGE</code> 直接写入 <a href="https://neo4j.com">Neo4j</a>。
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python" alt="Python 3.10+"/>
+  <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
+  <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
+  <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT"/>
+</p>
+
+---
+
+## 为什么会有这个项目
+
+市面上大多数知识图谱 MCP 服务器都内置 LLM 调用，要求你再配置一个 API Key。
+**neo4j-kg-mcp** 反其道而行：抽取由宿主平台的模型——Claude、GPT、Gemini、DeepSeek 等——
+在你的 Agent 内部的对话循环中完成，服务器专职处理图谱写入层：文档解析、**本体校验**、
+**参数化 Cypher 生成**、可审计的 Neo4j 写入。
+
+它是 MCP 生态里缺失的那块“图谱构建”拼图：
+
+- **零 LLM 配置** —— 服务器本身无任何 LLM 依赖，装好只需配一个 Neo4j 连接
+- **Schema 驱动 & 交互式生成** —— 用 YAML 定义本体，与 Agent 对话式校验、迭代直到通过
+- **长任务友好** —— 逐块在对话中推进、崩溃/重启后续跑、永不产生重复节点
+
+---
+
+## 功能特性
+
+| 特性 | 说明 |
+|------|------|
+| 🔌 **MCP 原生** | 8 个清晰的工具；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
+| 🤖 **Agent = 引擎** | 无内置 LLM、无 API Key —— 抽取质量跟随你平台的模型水平 |
+| 📚 **多格式文档** | PDF、DOCX/DOC、XLSX/XLS、TXT —— 单文件、文件夹批量、内联文本三种方式 |
+| 📝 **本体（Schema）管理** | 预设模板 + YAML；`validate_schema` 返回结构化错误清单，Agent 可迭代修正 |
+| 🧱 **约束强制执行** | 写入前按本体校验实体类型、关系类型与端点约束 |
+| 🛡️ **安全设计** | 参数化 Cypher（防注入）、标识符清洗、只读查询白名单 |
+| ⏸️ **断点续传** | 按任务落盘进度；崩溃或重启后恢复 |
+| ♻️ **幂等写入** | `MERGE` 语义 —— 续跑或重复提交分块不会产生重复节点/边 |
+
+---
+
+## 快速体验
+
+```
+用户：用这个 schema 把 docs/product-report.pdf 入库
+ 1. Agent 起草 Schema → validate_schema → 按错误清单修正 → 通过
+ 2. start_extraction(document={path|text}, schema=定稿)
+      ← {job_id, total_chunks, chunk_text, instructions}
+ 3. Agent 读块产出三元组 → submit_triples
+      ← {accepted, rejected:[{triple, reason}], next_chunk}
+ 4. ……循环直到完成……
+ 5. get_job_status 汇总；query_graph 在 Neo4j 中验证
+```
+
+随时可打断并给 Agent 新指令（如"公司名统一用全称"），从下一块起立即生效。
+
+---
+
+## 安装与配置
+
+### 前置要求
+
+- Python 3.10+
+- 运行中的 Neo4j 5.x
+
+### 1. 安装
+
+```bash
+pip install -e neo4j-kg-mcp
+# 或
+pip install -r requirements.txt
+```
+
+### 2. Claude Code / Cursor（stdio）
+
+在 `.mcp.json` 中添加：
+
+```json
+{
+  "mcpServers": {
+    "neo4j-kg-mcp": {
+      "command": "python",
+      "args": ["-m", "kg_mcp.server"],
+      "env": {
+        "NEO4J_URI": "bolt://localhost:7687",
+        "NEO4J_USER": "neo4j",
+        "NEO4J_PASSWORD": "your_password"
+      }
+    }
+  }
+}
+```
+
+不设 `NEO4J_*` 环境变量也行——直接在对话里调用 `configure_neo4j` 传入凭据。
+
+### 3. WorkBuddy / Dify / n8n（Streamable HTTP）
+
+```bash
+python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
+```
+
+平台对接地址：`http://<host>:8765/mcp`
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `NEO4J_URI` | `bolt://localhost:7687` | Neo4j Bolt 地址 |
+| `NEO4J_USER` | `neo4j` | 用户名 |
+| `NEO4J_PASSWORD` | — | 密码（若用 `configure_neo4j` 可省略） |
+
+任务进度存放于 `.data/jobs/<job_id>/`，删除该目录即重置。
+
+---
+
+## 工具清单（8 个）
+
+| 工具 | 作用 |
+|------|------|
+| `configure_neo4j` | 设置并测试 Neo4j 连接 |
+| `list_schema_templates` | 列出内置本体模板（完整 YAML） |
+| `validate_schema` | 校验本体 YAML，返回结构化错误清单供 Agent 迭代 |
+| `start_extraction` | 解析文档、分块，返回第 0 块 + 抽取指令 |
+| `submit_triples` | 校验并写入某一块的三元组，返回下一块 |
+| `get_job_status` | 查询任务进度 |
+| `resume_extraction` | 从一个任务的首个未完成块续跑 |
+| `query_graph` | 只读 Cypher 查询（白名单：MATCH/RETURN/WITH/ORDER BY/LIMIT） |
+
+### 示例 Schema（本体）YAML
+
+```yaml
+entities:
+  - name: Person
+    properties: [name, role]
+  - name: Company
+    properties: [name, industry]
+
+relationships:
+  - {head: Person, relation: worksAt, tail: Company}
+  - {head: Person, relation: develops, tail: Product}
+```
+
+---
+
+## 架构
+
+```
+┌─────────────────────────────┐
+│  Claude Code / WorkBuddy    │
+│  (平台 LLM = 抽取引擎)       │
+│  读块 → 产出三元组            │◄── MCP 工具调用
+└──────────┬──────────────────┘
+           ▼
+┌─────────────────────────────┐
+│  neo4j-kg-mcp（无 LLM）      │
+│  doc_loader · schema_mgr    │
+│  三元组校验 · cypher 生成    │
+│  graph_store · job_store    │
+└──────────┬──────────────────┘
+           ▼
+         ┌──────┐
+         │Neo4j │
+         └──────┘
+```
+
+**核心设计决策**
+
+| 决策 | 理由 |
+|------|------|
+| 不内置 LLM | 装好即用（只配 Neo4j）；抽取质量跟随平台模型；成本归现有订阅 |
+| 分块对话循环 | 大文档不爆上下文；约 2000 字符一块保持抽取精准；逐块落盘可续传 |
+| 拒绝而非静默过滤 | 被拒三元组把原因返回 Agent，可当场修正重交 —— 无静默的数据缺口 |
+| `MERGE` 写入 | 幂等：续跑 / 重复提交分块绝不产生重复节点或边 |
+
+---
+
+## 开发
+
+```bash
+pytest tests/ -v        # 单元 + 模拟端到端
+```
+
+测试覆盖：Schema 校验、三元组校验（拒绝原因回流）、防注入 Cypher、任务持久化与续传。
+另有针对真实 Neo4j 的端到端脚本，可走通完整 MCP 流程。
+
+---
+
+## 许可证
+
+[MIT](LICENSE)
+
+---
+
+<p align="center">
+  <strong>如果这个项目对你有帮助，欢迎 ⭐ Star</strong><br/>
+  <a href="https://github.com/happy-momo/neo4j-kg-mcp">GitHub 仓库</a>
+</p>

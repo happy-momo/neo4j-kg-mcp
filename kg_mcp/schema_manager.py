@@ -1,0 +1,395 @@
+"""
+Schema（元数据/本体）管理与校验
+
+职责：
+1. 解析并校验 YAML Schema（结构、关系端点约束、属性规范）
+2. 内置模板管理
+3. 三元组校验：检查 Agent 产出的三元组是否符合 Schema，**返回拒绝原因**
+   （拒绝原因回流给 Agent 是本模块与原 extractor._filter_triples 的关键差异）
+"""
+
+import re
+import yaml
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+
+@dataclass
+class Schema:
+    """解析后的本体定义"""
+    entities: Dict[str, List[str]]       # 实体类型 -> 属性列表
+    relationships: Dict[str, Dict]       # 关系名 -> {head, tail}
+    raw_yaml: str = ""
+
+    @property
+    def entity_names(self) -> List[str]:
+        return list(self.entities.keys())
+
+    @property
+    def relation_names(self) -> List[str]:
+        return list(self.relationships.keys())
+
+    def to_constraints_text(self) -> str:
+        """生成给 Agent 看的约束说明文本"""
+        lines = []
+        lines.append("允许的实体类型及其属性:")
+        for name, props in self.entities.items():
+            lines.append(f"  - {name}: 属性 {props}")
+        lines.append("允许的关系类型及端点约束:")
+        for rel, info in self.relationships.items():
+            lines.append(f"  - {rel}: {info['head']} -> {info['tail']}")
+        return "\n".join(lines)
+
+
+class SchemaValidationError(Exception):
+    """Schema 校验失败（携带结构化错误清单）"""
+
+    def __init__(self, errors: List[str]):
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+# ==================== Schema 解析与校验 ====================
+
+def parse_and_validate_schema(schema_yaml: str) -> Schema:
+    """
+    解析 YAML 并做完整校验。
+
+    Args:
+        schema_yaml: YAML 格式的本体定义字符串
+
+    Returns:
+        Schema 对象
+
+    Raises:
+        SchemaValidationError: 校验失败，errors 为人类可读的错误清单
+            （供调用方 Agent 迭代修正）
+    """
+    errors: List[str] = []
+
+    try:
+        data = yaml.safe_load(schema_yaml)
+    except yaml.YAMLError as e:
+        raise SchemaValidationError([f"YAML 解析失败: {e}"])
+
+    if not isinstance(data, dict):
+        raise SchemaValidationError(["Schema 顶层必须是映射（dict），包含 entities 和 relationships"])
+
+    # ---- entities 校验 ----
+    entities: Dict[str, List[str]] = {}
+    raw_entities = data.get("entities")
+    if not isinstance(raw_entities, list) or not raw_entities:
+        errors.append("缺少有效的 entities 列表（至少定义一个实体类型）")
+        raw_entities = []
+
+    for i, ent in enumerate(raw_entities):
+        if not isinstance(ent, dict) or not ent.get("name"):
+            errors.append(f"entities[{i}]: 缺少 name 字段")
+            continue
+        name = str(ent["name"]).strip()
+        if not name:
+            errors.append(f"entities[{i}]: name 不能为空")
+            continue
+        if name in entities:
+            errors.append(f"实体类型 '{name}' 重复定义")
+            continue
+        props = ent.get("properties", [])
+        if not isinstance(props, list):
+            errors.append(f"实体 '{name}' 的 properties 必须是字符串列表")
+            props = []
+        clean_props = []
+        for p in props:
+            if not isinstance(p, str) or not p.strip():
+                errors.append(f"实体 '{name}' 存在空的或非字符串的属性名")
+                continue
+            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', p.strip()):
+                errors.append(
+                    f"实体 '{name}' 的属性 '{p}' 不是合法标识符"
+                    "（仅允许字母/数字/下划线，且不以数字开头）"
+                )
+                continue
+            clean_props.append(p.strip())
+        entities[name] = clean_props
+
+    # ---- relationships 校验 ----
+    relationships: Dict[str, Dict] = {}
+    raw_rels = data.get("relationships")
+    if not isinstance(raw_rels, list) or not raw_rels:
+        errors.append("缺少有效的 relationships 列表（至少定义一个关系）")
+        raw_rels = []
+
+    for i, rel in enumerate(raw_rels):
+        if not isinstance(rel, dict):
+            errors.append(f"relationships[{i}]: 必须是包含 head/relation/tail 的映射")
+            continue
+        head = str(rel.get("head", "")).strip()
+        tail = str(rel.get("tail", "")).strip()
+        relation = str(rel.get("relation", "")).strip()
+
+        if not (head and tail and relation):
+            errors.append(
+                f"relationships[{i}]: head/relation/tail 三个字段均必填"
+                f"（当前: head={head!r}, relation={relation!r}, tail={tail!r}）"
+            )
+            continue
+
+        if relation in relationships:
+            errors.append(f"关系 '{relation}' 重复定义")
+            continue
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', relation):
+            errors.append(
+                f"关系名 '{relation}' 不是合法标识符"
+                "（仅允许字母/数字/下划线，且不以数字开头）"
+            )
+            continue
+        if head not in entities:
+            errors.append(
+                f"关系 '{relation}' 的 head 类型 '{head}' 未在 entities 中定义"
+                f"（可用实体类型: {sorted(entities.keys())}）"
+            )
+            continue
+        if tail not in entities:
+            errors.append(
+                f"关系 '{relation}' 的 tail 类型 '{tail}' 未在 entities 中定义"
+                f"（可用实体类型: {sorted(entities.keys())}）"
+            )
+            continue
+
+        relationships[relation] = {"head": head, "tail": tail}
+
+    if errors:
+        raise SchemaValidationError(errors)
+
+    return Schema(entities=entities, relationships=relationships, raw_yaml=schema_yaml)
+
+
+# ==================== 三元组校验（拒绝原因回流） ====================
+
+@dataclass
+class RejectedTriple:
+    """被拒绝的三元组及原因"""
+    triple: Dict
+    reason: str
+
+
+@dataclass
+class TripleValidationResult:
+    """三元组校验结果"""
+    accepted: List[Dict] = field(default_factory=list)
+    rejected: List[RejectedTriple] = field(default_factory=list)
+
+    @property
+    def accepted_count(self) -> int:
+        return len(self.accepted)
+
+
+def validate_triples(triples: List[Dict], schema: Schema) -> TripleValidationResult:
+    """
+    校验 Agent 提交的三元组列表。
+
+    每条三元组独立校验，非法者带原因拒绝（原因回流给 Agent 以便修正重交）。
+
+    三元组字段: head, head_type, head_properties, relation, tail, tail_type, tail_properties
+    """
+    result = TripleValidationResult()
+
+    for raw in triples:
+        # 归一化：宽容键名（camelCase -> snake_case 由 Agent 常见习惯决定）
+        t = _normalize_triple(raw)
+
+        if not isinstance(t, dict):
+            result.rejected.append(RejectedTriple(raw, "三元组必须是映射（dict）"))
+            continue
+
+        head = str(t.get("head", "")).strip()
+        tail = str(t.get("tail", "")).strip()
+        head_type = str(t.get("head_type", "")).strip()
+        tail_type = str(t.get("tail_type", "")).strip()
+        relation = str(t.get("relation", "")).strip()
+
+        if not head:
+            result.rejected.append(RejectedTriple(t, "缺少 head（头实体名称）"))
+            continue
+        if not tail:
+            result.rejected.append(RejectedTriple(t, "缺少 tail（尾实体名称）"))
+            continue
+
+        if head_type not in schema.entities:
+            result.rejected.append(RejectedTriple(
+                t, f"头实体类型 '{head_type}' 不在 Schema 中（允许: {schema.entity_names}）"))
+            continue
+        if tail_type not in schema.entities:
+            result.rejected.append(RejectedTriple(
+                t, f"尾实体类型 '{tail_type}' 不在 Schema 中（允许: {schema.entity_names}）"))
+            continue
+        if relation not in schema.relationships:
+            result.rejected.append(RejectedTriple(
+                t, f"关系 '{relation}' 不在 Schema 中（允许: {schema.relation_names}）"))
+            continue
+
+        # 关系端点约束
+        constraint = schema.relationships[relation]
+        if head_type != constraint["head"] or tail_type != constraint["tail"]:
+            result.rejected.append(RejectedTriple(
+                t, f"关系 '{relation}' 要求端点 {constraint['head']} -> {constraint['tail']}，"
+                   f"实际为 {head_type} -> {tail_type}"))
+            continue
+
+        # 属性键必须可清洗为合法标识符（Cypher 注入防护，非法键在生成时会被丢弃，提前告知）
+        head_props = t.get("head_properties") or {}
+        tail_props = t.get("tail_properties") or {}
+        if not isinstance(head_props, dict) or not isinstance(tail_props, dict):
+            result.rejected.append(RejectedTriple(
+                t, "head_properties/tail_properties 必须是映射（dict）"))
+            continue
+
+        bad_key = _find_bad_prop_key(head_props) or _find_bad_prop_key(tail_props)
+        if bad_key:
+            result.rejected.append(RejectedTriple(
+                t, f"属性名 '{bad_key}' 非法（仅允许字母/数字/下划线，且不以数字开头）"))
+            continue
+
+        result.accepted.append({
+            "head": head,
+            "head_type": head_type,
+            "head_properties": {str(k): v for k, v in head_props.items() if v is not None},
+            "relation": relation,
+            "tail": tail,
+            "tail_type": tail_type,
+            "tail_properties": {str(k): v for k, v in tail_props.items() if v is not None},
+        })
+
+    return result
+
+
+def _normalize_triple(raw) -> dict | None:
+    """宽容归一化：支持 camelCase 键（headType/headProperties 等）"""
+    if not isinstance(raw, dict):
+        return None
+    key_map = {
+        "headType": "head_type",
+        "headProperties": "head_properties",
+        "headProps": "head_properties",
+        "tailType": "tail_type",
+        "tailProperties": "tail_properties",
+        "tailProps": "tail_properties",
+    }
+    out = dict(raw)
+    for old, new in key_map.items():
+        if old in out and new not in out:
+            out[new] = out.pop(old)
+    return out
+
+
+def _find_bad_prop_key(props: Dict) -> Optional[str]:
+    """找到第一个无法清洗为合法 Cypher 标识符的属性键"""
+    for k in props.keys():
+        safe = re.sub(r'[^\w]', '', str(k))
+        if not safe or safe[0].isdigit():
+            return str(k)
+    return None
+
+
+# ==================== 内置模板 ====================
+
+SCHEMA_TEMPLATES: Dict[str, Dict] = {
+    "人员组织关系": {
+        "description": "人员、组织、部门等实体，适合企业人事管理、组织架构分析",
+        "yaml": """entities:
+  - name: Person
+    properties: [name, age, gender, position, email]
+  - name: Organization
+    properties: [name, industry, location, founded]
+  - name: Department
+    properties: [name, function]
+  - name: Location
+    properties: [name, country, city]
+  - name: Project
+    properties: [name, status, start_date, end_date]
+
+relationships:
+  - {head: Person, relation: worksAt, tail: Organization}
+  - {head: Person, relation: belongsTo, tail: Department}
+  - {head: Person, relation: livesIn, tail: Location}
+  - {head: Person, relation: manages, tail: Person}
+  - {head: Person, relation: worksOn, tail: Project}
+  - {head: Department, relation: partOf, tail: Organization}
+  - {head: Organization, relation: locatedIn, tail: Location}
+  - {head: Organization, relation: partnersWith, tail: Organization}
+""",
+    },
+    "产品供应链": {
+        "description": "产品、供应商、制造商等实体，适合供应链分析",
+        "yaml": """entities:
+  - name: Product
+    properties: [name, category, price, sku]
+  - name: Supplier
+    properties: [name, country, rating]
+  - name: Manufacturer
+    properties: [name, location, capacity]
+  - name: Customer
+    properties: [name, type, region]
+  - name: Warehouse
+    properties: [name, location, capacity]
+
+relationships:
+  - {head: Product, relation: suppliedBy, tail: Supplier}
+  - {head: Product, relation: manufacturedBy, tail: Manufacturer}
+  - {head: Customer, relation: purchases, tail: Product}
+  - {head: Supplier, relation: deliversTo, tail: Manufacturer}
+  - {head: Manufacturer, relation: storesAt, tail: Warehouse}
+  - {head: Warehouse, relation: serves, tail: Customer}
+""",
+    },
+    "学术论文引用": {
+        "description": "论文、作者、期刊等实体，适合学术文献分析",
+        "yaml": """entities:
+  - name: Paper
+    properties: [title, year, venue, doi]
+  - name: Author
+    properties: [name, affiliation, research_area]
+  - name: Journal
+    properties: [name, publisher, field]
+  - name: Conference
+    properties: [name, year, location]
+  - name: Institution
+    properties: [name, country, type]
+
+relationships:
+  - {head: Paper, relation: writtenBy, tail: Author}
+  - {head: Paper, relation: publishedIn, tail: Journal}
+  - {head: Paper, relation: presentedAt, tail: Conference}
+  - {head: Paper, relation: cites, tail: Paper}
+  - {head: Author, relation: affiliatedWith, tail: Institution}
+  - {head: Author, relation: collaboratesWith, tail: Author}
+""",
+    },
+    "医疗健康知识": {
+        "description": "疾病、症状、药物等实体，适合医疗健康领域",
+        "yaml": """entities:
+  - name: Disease
+    properties: [name, icd_code, category, severity]
+  - name: Symptom
+    properties: [name, severity, duration]
+  - name: Drug
+    properties: [name, generic_name, dosage_form]
+  - name: Treatment
+    properties: [name, type, duration]
+  - name: Organ
+    properties: [name, system, function]
+
+relationships:
+  - {head: Disease, relation: hasSymptom, tail: Symptom}
+  - {head: Disease, relation: treatedBy, tail: Treatment}
+  - {head: Drug, relation: treats, tail: Disease}
+  - {head: Disease, relation: affects, tail: Organ}
+  - {head: Treatment, relation: usesDrug, tail: Drug}
+""",
+    },
+}
+
+
+def get_template_yaml(template_name: str) -> Optional[str]:
+    """获取内置模板的 YAML；不存在返回 None"""
+    tpl = SCHEMA_TEMPLATES.get(template_name)
+    return tpl["yaml"] if tpl else None

@@ -1,0 +1,21 @@
+[project]
+name = "neo4j-kg-mcp"
+version = "0.1.0"
+description = "Zero-LLM-config Neo4j MCP server: Agent-driven knowledge graph extraction into Neo4j. No API keys — your agent is the engine."
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.2.0",
+    "neo4j>=5.13.0",
+    "pypdf>=4.0.0",
+    "python-docx>=0.8.11",
+    "pandas>=2.0.0",
+    "openpyxl>=3.1.0",
+    "pyyaml>=6.0.1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["kg_mcp*"]
