@@ -7,6 +7,7 @@ Neo4j-Graph-MCP Server 入口
 - validate_schema       Schema 校验（错误清单回流供 Agent 迭代）
 - start_extraction      开始抽取：解析分块，返回第一块 + 抽取指令
 - submit_triples        提交三元组：校验（拒绝原因回流）→ 写入 → 返回下一块
+- resubmit_triples      重提被拒/修正后的三元组：重新校验写入，不移动块进度
 - get_job_status        任务进度
 - resume_extraction     断点续传
 - query_graph           只读 Cypher 查询（白名单）
@@ -17,7 +18,9 @@ Neo4j-Graph-MCP Server 入口
 """
 
 import argparse
+import hashlib
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -26,8 +29,9 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.auth.provider import AccessToken
 
-from kg_mcp.settings import Neo4jTarget, get_env_neo4j_target
+from kg_mcp.settings import Neo4jTarget, get_auth_token, get_env_neo4j_target
 from kg_mcp.schema_manager import (
     SCHEMA_TEMPLATES,
     SchemaValidationError,
@@ -43,18 +47,59 @@ from kg_mcp.extraction_store import extraction_store
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("kg_mcp")
 
-mcp = FastMCP(
-    "neo4j-kg-mcp",
-    instructions=(
-        "知识图谱抽取服务器（不含 LLM）。典型流程：\n"
-        "1. 若尚未配置 Neo4j（configure_neo4j 或环境变量），先配置连接；\n"
-        "2. list_schema_templates 查看模板 / 起草 YAML，用 validate_schema 校验迭代；\n"
-        "3. start_extraction 开始任务，按返回的 chunk_text 抽取三元组；\n"
-        "4. submit_triples 提交三元组，根据 rejected 原因修正，循环至完成；\n"
-        "5. get_job_status 汇总，query_graph 验证入库结果。\n"
-        "中断后用 resume_extraction 续传，不会重复录入。"
-    ),
-)
+
+class StaticTokenVerifier:
+    """极简 Bearer 令牌验证器：比对恒定令牌，用于 HTTP 模式的访问控制。
+
+    默认并行 secured by MCP_AUTH_TOKEN。只通过 FastMCP 的 token_verifier 挂载到
+    HTTP transport；stdio transport 不经过鉴权（本地父子进程管道天然可信）。
+    """
+
+    def __init__(self, token: str):
+        self._token = token
+
+    async def verify_token(self, token: str):
+        if token == self._token:
+            return AccessToken(token=token, client_id="static", scopes=["*"])
+        return None
+
+
+def _make_server() -> FastMCP:
+    """构造 MCP Server 实例。
+
+    设置 MCP_AUTH_TOKEN 时，HTTP transport 强制 Bearer 鉴权（否则 401）；
+    未设置则 HTTP 与 stdio 都不鉴权（向后兼容）。stdio 本地使用不受影响。
+    """
+    token = get_auth_token()
+    kwargs = {}
+    if token:
+        from mcp.server.auth.settings import AuthSettings
+
+        kwargs.update(
+            token_verifier=StaticTokenVerifier(token),
+            auth=AuthSettings(
+                issuer_url="http://localhost",          # 占位；静态令牌不发起真实 OAuth
+                resource_server_url="http://localhost/mcp",
+                required_scopes=["*"],
+            ),
+        )
+        logger.info("HTTP 鉴权已启用（MCP_AUTH_TOKEN 已设置）")
+    return FastMCP(
+        "neo4j-kg-mcp",
+        instructions=(
+            "知识图谱抽取服务器（不含 LLM）。典型流程：\n"
+            "1. 若尚未配置 Neo4j（configure_neo4j 或环境变量），先配置连接；\n"
+            "2. list_schema_templates 查看模板 / 起草 YAML，用 validate_schema 校验迭代；\n"
+            "3. start_extraction 开始任务，按返回的 chunk_text 抽取三元组；\n"
+            "4. submit_triples 提交三元组，根据 rejected 原因修正后可用 resubmit_triples 重发，循环至完成；\n"
+            "5. get_job_status 汇总，query_graph 验证入库结果。\n"
+            "中断后用 resume_extraction 续传，不会重复录入。"
+        ),
+        **kwargs,
+    )
+
+
+mcp = _make_server()
 
 
 # ==================== 辅助 ====================
@@ -119,9 +164,23 @@ def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
     """组装返回给 Agent 的下一块信息；已完成返回 None"""
     if chunk_index is None or chunk_index >= job.total_chunks:
         return None
+    chunk_context = ""
+    if chunk_index > 0:
+        previous = job.chunk_texts[chunk_index - 1]
+        chunk_context = previous[-300:] if len(previous) > 300 else previous
     return {
         "chunk_index": chunk_index,
         "chunk_text": job.chunk_texts[chunk_index],
+        "chunk_context": chunk_context,
+        "known_entities": [
+            {
+                "entity_id": entity_id,
+                "name": entry["name"],
+                "type": entry["type"],
+                "aliases": entry.get("aliases", []),
+            }
+            for entity_id, entry in job.entity_registry.items()
+        ],
         "instructions": _build_extraction_instructions_from_schema_yaml(job.schema_yaml),
     }
 
@@ -140,11 +199,20 @@ def _build_extraction_instructions_from_schema_yaml(schema_yaml: str) -> str:
 def configure_neo4j(uri: str, user: str, password: str) -> str:
     """配置并测试 Neo4j 连接。环境变量已配置时可不调用。
 
+    注意：HTTP 暴露模式（已设置 MCP_AUTH_TOKEN）下本工具被禁用——防止任意到达端口的
+    客户端把图写库目标重指到其控制的 Neo4j（连接接管）。此模式下请改用环境变量
+    NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD 提供连接。stdio 本地模式不受影响。
+
     Args:
         uri: Neo4j Bolt URI，如 bolt://localhost:7687
         user: 用户名
         password: 密码
     """
+    if get_auth_token():
+        return (
+            "HTTP 暴露模式下已禁用 configure_neo4j（防止连接被任意客户端接管）。"
+            "请通过环境变量 NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD 配置连接后重启服务。"
+        )
     ok, msg = graph_store.configure(Neo4jTarget(uri=uri, user=user, password=password))
     return msg if ok else f"失败: {msg}"
 
@@ -208,12 +276,17 @@ def start_extraction(document: dict, schema, chunk_size: int = 2000) -> str:
     chunks, err = load_and_chunk(document, max_chunk_size=chunk_size, min_chunk_size=min(500, chunk_size))
     if err:
         return f"文档加载失败: {err}"
+    document_text = "\n".join(chunks)
+    document_sha256 = hashlib.sha256(document_text.encode("utf-8")).hexdigest()
+    document_id = f"doc:{document_sha256[:16]}"
 
     job = extraction_store.create_job(
         document_name=document.get("name") or document.get("path", "document"),
         schema=schema_obj,
         chunk_texts=chunks,
         chunk_size=chunk_size,
+        document_id=document_id,
+        document_sha256=document_sha256,
     )
 
     import json
@@ -267,23 +340,120 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
     schema_obj = parse_and_validate_schema(job.schema_yaml)
     validation = validate_triples(triples, schema_obj)
 
+    chunk_text = job.chunk_texts[chunk_index]
+    evidence_items = []
+    semantic_pending = []
+    semantic_rejected = []
+    resolved_triples = []
+
+    for triple in validation.accepted:
+        head = extraction_store.resolve_entity(
+            job,
+            triple["head_type"],
+            triple["head"],
+            triple.get("head_canonical_id"),
+        )
+        tail = extraction_store.resolve_entity(
+            job,
+            triple["tail_type"],
+            triple["tail"],
+            triple.get("tail_canonical_id"),
+        )
+        triple["head_canonical_id"] = head["entity_id"]
+        triple["tail_canonical_id"] = tail["entity_id"]
+        triple["job_id"] = job.job_id
+        triple["document_id"] = job.document_id
+        triple["chunk_index"] = chunk_index
+
+        evidence_quote = triple.pop("evidence_quote", None)
+        evidence_start = triple.pop("evidence_start", None)
+        evidence_end = triple.pop("evidence_end", None)
+        confidence = triple.pop("confidence", None)
+        statement_type = triple.pop("statement_type", None)
+
+        if evidence_quote:
+            quote_position = chunk_text.find(str(evidence_quote))
+            if quote_position < 0:
+                semantic_rejected.append({
+                    "triple": triple,
+                    "reason": "证据原文不属于当前 chunk",
+                })
+                continue
+            if evidence_start is None:
+                evidence_start = quote_position
+            if evidence_end is None:
+                evidence_end = evidence_start + len(str(evidence_quote))
+        else:
+            semantic_pending.append(triple)
+
+        if evidence_quote:
+            triple["evidence_quote"] = evidence_quote
+            triple["evidence_start"] = evidence_start
+            triple["evidence_end"] = evidence_end
+            triple["confidence"] = confidence if confidence is not None else 1.0
+            triple["statement_type"] = statement_type or "explicit"
+            evidence_id = hashlib.sha256(
+                f"{job.document_id}:{chunk_index}:{evidence_quote}".encode("utf-8")
+            ).hexdigest()[:16]
+            evidence_items.append({
+                "evidence_id": evidence_id,
+                "job_id": job.job_id,
+                "document_id": job.document_id,
+                "chunk_index": chunk_index,
+                "quote": evidence_quote,
+                "start": evidence_start,
+                "end": evidence_end,
+                "confidence": triple["confidence"],
+                "statement_type": triple["statement_type"],
+            })
+
+        resolved_triples.append(triple)
+
+    # 跨块规范化去重：同一规范实体、关系、属性只写入一次。
+    new_triples = []
+    for triple in resolved_triples:
+        key = extraction_store.triple_key(triple)
+        if key not in job.triple_registry:
+            new_triples.append(triple)
+
+    recorded_duplicate_count = sum(
+        1 for triple in resolved_triples
+        if extraction_store.triple_key(triple) in job.triple_registry
+    )
     # 写入 Neo4j（单块事务批）
     write_errors = []
-    if validation.accepted:
-        for batch in generate_batch_queries(validation.accepted, batch_size=50):
+    if new_triples:
+        for batch in generate_batch_queries(new_triples, batch_size=50):
             ok_count, errs = graph_store.write_triples(batch)
             write_errors.extend(errs)
 
+    new_count = 0
+    if not write_errors:
+        new_count = extraction_store.record_submission(
+            job,
+            chunk_index,
+            resolved_triples,
+            validation.duplicate_count,
+            len(validation.rejected) + len(semantic_rejected),
+            evidence_items,
+        )
+
     # 记录进度
     extraction_store.mark_chunk_done(
-        job, chunk_index, validation.accepted_count, len(validation.rejected)
+        job, chunk_index, new_count, len(validation.rejected) + len(semantic_rejected)
     )
 
     # 组装响应
     response = {
-        "accepted": validation.accepted_count,
+        "accepted": len(resolved_triples),
+        "duplicate_count": validation.duplicate_count + recorded_duplicate_count,
+        "new_triples": new_count,
+        "semantic_pending": semantic_pending,
+        "semantic_rejected": semantic_rejected,
         "rejected": [
             {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+        ] + [
+            item for item in semantic_rejected
         ],
         "write_errors": write_errors,
     }
@@ -299,6 +469,80 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
         response["state"] = "finished"
         response["summary"] = job.summary()
 
+    return json.dumps(response, ensure_ascii=False)
+
+
+@mcp.tool()
+def resubmit_triples(job_id: str, triples: list) -> str:
+    """重新提交被拒/修正后的三元组：重新校验并写入，不推进块进度、不落 completed。
+
+    与 submit_triples 的区别：本工具不移动抽取游标，也不影响任务的 completed /
+    total_triples 计数。适合修正 submit_triples 响应里 rejected 的三元组（原因已回流）
+    后原样或修改后重发；重复提交同一三元组由 Neo4j MERGE 保持幂等。
+
+    Args:
+        job_id: start_extraction 返回的任务 ID
+        triples: 三元组数组，字段同 submit_triples（head/head_type/head_properties/relation/tail/tail_type/tail_properties）
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+
+    if not isinstance(triples, list):
+        return "triples 必须是数组（无待重提内容时传 []）"
+
+    # 重新校验三元组（同样支持 rejected 原因回流）
+    schema_obj = parse_and_validate_schema(job.schema_yaml)
+    validation = validate_triples(triples, schema_obj)
+
+    resolved_triples = []
+    for triple in validation.accepted:
+        head = extraction_store.resolve_entity(
+            job, triple["head_type"], triple["head"], triple.get("head_canonical_id")
+        )
+        tail = extraction_store.resolve_entity(
+            job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id")
+        )
+        triple["head_canonical_id"] = head["entity_id"]
+        triple["tail_canonical_id"] = tail["entity_id"]
+        triple["job_id"] = job.job_id
+        triple["document_id"] = job.document_id
+        resolved_triples.append(triple)
+
+    new_triples = [
+        triple for triple in resolved_triples
+        if extraction_store.triple_key(triple) not in job.triple_registry
+    ]
+    for triple in new_triples:
+        key = extraction_store.triple_key(triple)
+        job.triple_registry[key] = {"triple": triple, "sources": ["resubmit"]}
+    extraction_store._save(job)
+
+    # 写入 Neo4j（单块事务批）——注意：不 mark_chunk_done，不改变块进度
+    write_errors = []
+    if new_triples:
+        for batch in generate_batch_queries(new_triples, batch_size=50):
+            ok_count, errs = graph_store.write_triples(batch)
+            write_errors.extend(errs)
+
+    response = {
+        "accepted": validation.accepted_count,
+        "duplicate_count": validation.duplicate_count,
+        "rejected": [
+            {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+        ],
+        "write_errors": write_errors,
+        "note": (
+            "本次重写不计入块进度；已接受的写入库（MERGE 幂等），"
+            "仍有拒绝的按 reason 修正后可再次 resubmit_triples"
+        ),
+    }
     return json.dumps(response, ensure_ascii=False)
 
 

@@ -107,21 +107,68 @@ class GraphStore:
 
         return succeeded, errors
 
+    def write_triples_with_stats(self, queries: List[CypherQuery]) -> Tuple[Dict, List[str]]:
+        """执行批量写入并返回 Neo4j 实际创建统计。"""
+        self._ensure_driver()
+        errors: List[str] = []
+        stats = {
+            "nodes_created": 0,
+            "relationships_created": 0,
+            "properties_set": 0,
+        }
+        try:
+            with self._driver.session() as session:
+                tx = session.begin_transaction()
+                try:
+                    for q in queries:
+                        result = tx.run(q.query, **q.parameters)
+                        summary = result.consume()
+                        counters = getattr(summary, "counters", None)
+                        if counters:
+                            stats["nodes_created"] += counters.nodes_created
+                            stats["relationships_created"] += counters.relationships_created
+                            stats["properties_set"] += counters.properties_set
+                    tx.commit()
+                except Exception as e:
+                    tx.rollback()
+                    errors.append(f"事务执行失败: {e}")
+        except Exception as e:
+            errors.append(f"事务执行失败: {e}")
+        return stats, errors
+
     # ---- 只读查询（白名单） ----
 
     _FORBIDDEN_KEYWORDS = (
         "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE",
-        "CALL", "LOAD", "FOREACH", "DROP", "INDEX", "CONSTRAINT",
+        "LOAD", "FOREACH", "DROP", "INDEX", "CONSTRAINT",
     )
     _ALLOWED_START = ("MATCH", "OPTIONAL", "WITH", "RETURN", "UNWIND")
+    # 纯只读系统程序（允许 CALL 开头），其余 CALL / 匿名事务 / dbms 变更一律拒绝
+    _ALLOWED_DB_CALLS = (
+        "CALL DB.LABELS()",
+        "CALL DB.LABELS",
+        "CALL DB.RELATIONSHIPTYPES()",
+        "CALL DB.RELATIONSHIPTYPES",
+        "CALL DB.SCHEMA()",
+        "CALL DB.SCHEMA",
+        "CALL DB.INDEXES()",
+        "CALL DB.INDEXES",
+        "CALL DB.CONSTRAINTS()",
+        "CALL DB.CONSTRAINTS",
+    )
+    # 查询中显式禁用 dbms 相关调用（如 dbms.kill / dbms.shutdown 等变更/危险操作）
+    _FORBIDDEN_DBMS = ("DBMS.",)
+    # 单次查询最大返回行数（即便调用方 limit 更高，也强制夹紧到此上限）
+    _MAX_READ_LIMIT = 1000
 
     def query_readonly(self, cypher: str, limit: int = 100) -> Tuple[List[Dict], Optional[str]]:
         """
         执行只读 Cypher 查询。
 
         白名单策略：
-        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头（剥离注释后）
+        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头，或为受允许的 CALL db.* 只读程序
         - 命中禁止关键字（词边界匹配）即拒绝
+        - 无论查询是否自带 LIMIT，都强制夹紧到单次查询上限
 
         Returns:
             (记录列表, 错误信息)
@@ -136,22 +183,31 @@ class GraphStore:
         if not compact:
             return [], "查询语句为空"
 
-        first_word = re.match(r'[A-Za-z]+', compact)
-        if not first_word or first_word.group(0).upper() not in self._ALLOWED_START:
-            return [], (
-                f"只读查询必须以 {', '.join(self._ALLOWED_START)} 开头，"
-                f"禁止使用 {'/'.join(self._FORBIDDEN_KEYWORDS)}"
-            )
-
         upper = compact.upper()
+
+        # 系统只读程序（CALL db.*）放行；其余含 CALL 的语句走通用白名单逻辑拒绝
+        is_allowed_db_call = any(upper.startswith(pfx) for pfx in self._ALLOWED_DB_CALLS)
+        if is_allowed_db_call:
+            # dbms.* 变更/危险操作即使看似 db. 开头也拒绝
+            if any(k in upper for k in self._FORBIDDEN_DBMS):
+                return [], "CALL 中禁止使用 dbms 变更操作"
+        else:
+            first_word = re.match(r'[A-Za-z]+', upper)
+            if not first_word or first_word.group(0) not in self._ALLOWED_START:
+                return [], (
+                    f"只读查询必须以 {', '.join(self._ALLOWED_START)} 开头，"
+                    f"或使用受允许的只读系统调用（CALL db.labels() / CALL db.schema()）"
+                )
+            # 非 db.* 的普通查询，任何 CALL/写关键字都拒绝
+            if re.search(r'\bCALL\b', upper):
+                return [], "只读查询中禁止使用 CALL（仅允许调用内置只读系统程序）"
+
         for kw in self._FORBIDDEN_KEYWORDS:
             if re.search(r'\b' + kw + r'\b', upper):
                 return [], f"只读查询中禁止使用 {kw}"
 
-        # 强制安全上限：查询本身没写 LIMIT 时自动追加
-        effective = cypher
-        if not re.search(r'\bLIMIT\b', upper):
-            effective = f"{cypher} LIMIT {int(limit)}"
+        # 强制安全上限：无论查询是否自带 LIMIT 都夹紧到单次上限
+        effective = self._clamp_limit(compact, upper, limit)
 
         try:
             with self._driver.session() as session:
@@ -161,6 +217,18 @@ class GraphStore:
                 return [_summarize_record(r) for r in records], None
         except Exception as e:
             return [], f"查询执行失败: {e}"
+
+    def _clamp_limit(self, compact: str, upper: str, requested: int) -> str:
+        """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。"""
+        cap = min(max(1, int(requested)), self._MAX_READ_LIMIT)
+        m = re.search(r'\bLIMIT\s+(\d+)', compact, flags=re.IGNORECASE)
+        if m:
+            given = int(m.group(1))
+            effective = min(given, cap)
+            # 仅替换 LIMIT 后的数值（保留其余查询结构）
+            pre, mid, post = compact[: m.start()], m.group(0), compact[m.end():]
+            return pre + re.sub(r'\d+', str(effective), mid, count=1) + post
+        return f"{compact} LIMIT {cap}"
 
     # ---- 统计 ----
 

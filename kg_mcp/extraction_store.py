@@ -11,6 +11,8 @@
 
 import json
 import os
+import hashlib
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -36,6 +38,13 @@ class JobState:
     total_rejected: int = 0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    document_id: str = ""
+    document_sha256: str = ""
+    entity_registry: Dict[str, Dict] = field(default_factory=dict)
+    triple_registry: Dict[str, Dict] = field(default_factory=dict)
+    chunk_submissions: Dict[str, Dict] = field(default_factory=dict)
+    evidence: Dict[str, List[Dict]] = field(default_factory=dict)
+    write_stats: Dict[str, int] = field(default_factory=dict)
     # 当前游标：下一块索引（仅内存使用，落盘由 completed 推导）
 
     def pending_chunks(self) -> List[int]:
@@ -59,7 +68,13 @@ class JobState:
                 "percent": self.progress_percent(),
             },
             "total_triples": self.total_triples,
+            "new_triples": self.write_stats.get("new_triples", self.total_triples),
+            "duplicate_triples": self.write_stats.get("duplicate_triples", 0),
             "total_rejected": self.total_rejected,
+            "entity_count": len(self.entity_registry),
+            "document_id": self.document_id,
+            "document_sha256": self.document_sha256,
+            "evidence_count": sum(len(items) for items in self.evidence.values()),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -83,7 +98,8 @@ class ExtractionStore:
         return self.data_dir / job_id / "job.json"
 
     def create_job(self, document_name: str, schema: Schema,
-                   chunk_texts: List[str], chunk_size: int) -> JobState:
+                   chunk_texts: List[str], chunk_size: int,
+                   document_id: str = "", document_sha256: str = "") -> JobState:
         """创建新任务并落盘"""
         job_id = f"j-{uuid.uuid4().hex[:8]}"
         job = JobState(
@@ -93,6 +109,8 @@ class ExtractionStore:
             chunk_size=chunk_size,
             total_chunks=len(chunk_texts),
             chunk_texts=chunk_texts,
+            document_id=document_id,
+            document_sha256=document_sha256,
         )
         self._save(job)
         return job
@@ -117,6 +135,13 @@ class ExtractionStore:
                 total_rejected=data.get("total_rejected", 0),
                 created_at=data.get("created_at", 0),
                 updated_at=data.get("updated_at", 0),
+                document_id=data.get("document_id", ""),
+                document_sha256=data.get("document_sha256", ""),
+                entity_registry=data.get("entity_registry", {}),
+                triple_registry=data.get("triple_registry", {}),
+                chunk_submissions=data.get("chunk_submissions", {}),
+                evidence=data.get("evidence", {}),
+                write_stats=data.get("write_stats", {}),
             )
         except (json.JSONDecodeError, KeyError) as e:
             return None
@@ -148,6 +173,106 @@ class ExtractionStore:
             job.failed.append(chunk_index)
         job.updated_at = time.time()
         self._save(job)
+
+    def record_submission(self, job: JobState, chunk_index: int,
+                          accepted_triples: List[Dict],
+                          duplicate_count: int, rejected_count: int,
+                          evidence_items: Optional[List[Dict]] = None) -> int:
+        """跨块去重、实体注册与证据持久化；返回本次新增三元组数。"""
+        evidence_items = evidence_items or []
+        new_count = 0
+        cross_duplicates = 0
+
+        for triple in accepted_triples:
+            key = self.triple_key(triple)
+            if key in job.triple_registry:
+                cross_duplicates += 1
+                job.triple_registry[key]["sources"].append(chunk_index)
+                job.triple_registry[key]["sources"] = sorted(set(job.triple_registry[key]["sources"]))
+                continue
+
+            job.triple_registry[key] = {
+                "triple": triple,
+                "sources": [chunk_index],
+            }
+            new_count += 1
+
+        job.chunk_submissions[str(chunk_index)] = {
+            "triple_keys": [
+                self.triple_key(triple) for triple in accepted_triples
+            ],
+            "duplicate_count": duplicate_count + cross_duplicates,
+            "rejected_count": rejected_count,
+        }
+
+        for item in evidence_items:
+            evidence_id = item.get("evidence_id", "")
+            if evidence_id:
+                job.evidence.setdefault(evidence_id, []).append(item)
+
+        job.write_stats["duplicate_triples"] = (
+            job.write_stats.get("duplicate_triples", 0)
+            + duplicate_count
+            + cross_duplicates
+        )
+        job.write_stats["new_triples"] = (
+            job.write_stats.get("new_triples", 0) + new_count
+        )
+        job.updated_at = time.time()
+        self._save(job)
+        return new_count
+
+    @staticmethod
+    def triple_key(triple: Dict) -> str:
+        """生成跨块规范化三元组 key。"""
+        normalized = {
+            "head": triple.get("head_canonical_id")
+                    or f"{triple.get('head_type')}:{triple.get('head')}",
+            "tail": triple.get("tail_canonical_id")
+                    or f"{triple.get('tail_type')}:{triple.get('tail')}",
+            "relation": triple.get("relation"),
+            "head_properties": triple.get("head_properties") or {},
+            "tail_properties": triple.get("tail_properties") or {},
+        }
+        return json.dumps(normalized, ensure_ascii=False, sort_keys=True, default=str)
+
+    def resolve_entity(self, job: JobState, entity_type: str,
+                       mention: str, explicit_id: Optional[str] = None) -> Dict:
+        """按作业内别名或规范 ID 消歧实体。"""
+        mention = str(mention).strip()
+        normalized = re.sub(r"\s+", "", mention).lower()
+
+        if explicit_id:
+            entry = job.entity_registry.get(explicit_id)
+            if entry:
+                entry.setdefault("aliases", [])
+                if mention not in entry["aliases"]:
+                    entry["aliases"].append(mention)
+                return entry
+
+        for entity_id, entry in job.entity_registry.items():
+            if entry.get("type") != entity_type:
+                continue
+            aliases = [entry.get("name", "")] + entry.get("aliases", [])
+            if normalized in {
+                re.sub(r"\s+", "", str(alias)).lower()
+                for alias in aliases
+            }:
+                if mention not in entry["aliases"]:
+                    entry.setdefault("aliases", []).append(mention)
+                return entry
+
+        seed = f"{entity_type}:{normalized}".encode("utf-8")
+        entity_id = f"{entity_type.lower()}:{hashlib.sha1(seed).hexdigest()[:12]}"
+        entry = {
+            "entity_id": entity_id,
+            "type": entity_type,
+            "name": mention,
+            "aliases": [mention],
+            "status": "candidate",
+        }
+        job.entity_registry[entity_id] = entry
+        return entry
 
     def _save(self, job: JobState):
         """原子写落盘"""

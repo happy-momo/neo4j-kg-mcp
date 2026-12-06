@@ -8,6 +8,7 @@ Schema（元数据/本体）管理与校验
    （拒绝原因回流给 Agent 是本模块与原 extractor._filter_triples 的关键差异）
 """
 
+import json
 import re
 import yaml
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ class Schema:
     entities: Dict[str, List[str]]       # 实体类型 -> 属性列表
     relationships: Dict[str, Dict]       # 关系名 -> {head, tail}
     raw_yaml: str = ""
+    property_types: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     @property
     def entity_names(self) -> List[str]:
@@ -34,7 +36,11 @@ class Schema:
         lines = []
         lines.append("允许的实体类型及其属性:")
         for name, props in self.entities.items():
-            lines.append(f"  - {name}: 属性 {props}")
+            typed = []
+            for prop in props:
+                prop_type = self.property_types.get(name, {}).get(prop)
+                typed.append(f"{prop}: {prop_type}" if prop_type else prop)
+            lines.append(f"  - {name}: 属性 {typed}")
         lines.append("允许的关系类型及端点约束:")
         for rel, info in self.relationships.items():
             lines.append(f"  - {rel}: {info['head']} -> {info['tail']}")
@@ -77,6 +83,7 @@ def parse_and_validate_schema(schema_yaml: str) -> Schema:
 
     # ---- entities 校验 ----
     entities: Dict[str, List[str]] = {}
+    property_types: Dict[str, Dict[str, str]] = {}
     raw_entities = data.get("entities")
     if not isinstance(raw_entities, list) or not raw_entities:
         errors.append("缺少有效的 entities 列表（至少定义一个实体类型）")
@@ -95,21 +102,42 @@ def parse_and_validate_schema(schema_yaml: str) -> Schema:
             continue
         props = ent.get("properties", [])
         if not isinstance(props, list):
-            errors.append(f"实体 '{name}' 的 properties 必须是字符串列表")
+            errors.append(f"实体 '{name}' 的 properties 必须是列表")
             props = []
         clean_props = []
+        prop_types = {}
         for p in props:
-            if not isinstance(p, str) or not p.strip():
+            prop_name = p
+            prop_type = None
+            if isinstance(p, dict):
+                prop_name = str(p.get("name", "")).strip()
+                prop_type = str(p.get("type", "")).strip().lower()
+                if prop_type and prop_type not in {"string", "number", "integer", "float", "boolean", "list"}:
+                    errors.append(
+                        f"实体 '{name}' 的属性 '{prop_name}' 类型不支持: {prop_type}"
+                    )
+                    continue
+            elif not isinstance(p, str) or not p.strip():
                 errors.append(f"实体 '{name}' 存在空的或非字符串的属性名")
                 continue
-            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', p.strip()):
+            else:
+                prop_name = p.strip()
+
+            if not prop_name:
+                errors.append(f"实体 '{name}' 存在空的或非字符串的属性名")
+                continue
+            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', prop_name):
                 errors.append(
-                    f"实体 '{name}' 的属性 '{p}' 不是合法标识符"
+                    f"实体 '{name}' 的属性 '{prop_name}' 不是合法标识符"
                     "（仅允许字母/数字/下划线，且不以数字开头）"
                 )
                 continue
-            clean_props.append(p.strip())
+            clean_props.append(prop_name)
+            if prop_type:
+                prop_types[prop_name] = prop_type
         entities[name] = clean_props
+        if prop_types:
+            property_types[name] = prop_types
 
     # ---- relationships 校验 ----
     relationships: Dict[str, Dict] = {}
@@ -160,7 +188,12 @@ def parse_and_validate_schema(schema_yaml: str) -> Schema:
     if errors:
         raise SchemaValidationError(errors)
 
-    return Schema(entities=entities, relationships=relationships, raw_yaml=schema_yaml)
+    return Schema(
+        entities=entities,
+        relationships=relationships,
+        raw_yaml=schema_yaml,
+        property_types=property_types,
+    )
 
 
 # ==================== 三元组校验（拒绝原因回流） ====================
@@ -177,6 +210,7 @@ class TripleValidationResult:
     """三元组校验结果"""
     accepted: List[Dict] = field(default_factory=list)
     rejected: List[RejectedTriple] = field(default_factory=list)
+    duplicate_count: int = 0
 
     @property
     def accepted_count(self) -> int:
@@ -192,6 +226,7 @@ def validate_triples(triples: List[Dict], schema: Schema) -> TripleValidationRes
     三元组字段: head, head_type, head_properties, relation, tail, tail_type, tail_properties
     """
     result = TripleValidationResult()
+    seen = set()
 
     for raw in triples:
         # 归一化：宽容键名（camelCase -> snake_case 由 Agent 常见习惯决定）
@@ -249,7 +284,16 @@ def validate_triples(triples: List[Dict], schema: Schema) -> TripleValidationRes
                 t, f"属性名 '{bad_key}' 非法（仅允许字母/数字/下划线，且不以数字开头）"))
             continue
 
-        result.accepted.append({
+        type_error = _validate_property_types(
+            head_props, schema.property_types.get(head_type, {})
+        ) or _validate_property_types(
+            tail_props, schema.property_types.get(tail_type, {})
+        )
+        if type_error:
+            result.rejected.append(RejectedTriple(t, type_error))
+            continue
+
+        normalized = {
             "head": head,
             "head_type": head_type,
             "head_properties": {str(k): v for k, v in head_props.items() if v is not None},
@@ -257,7 +301,24 @@ def validate_triples(triples: List[Dict], schema: Schema) -> TripleValidationRes
             "tail": tail,
             "tail_type": tail_type,
             "tail_properties": {str(k): v for k, v in tail_props.items() if v is not None},
-        })
+        }
+        for optional_key in (
+            "head_canonical_id", "tail_canonical_id",
+            "evidence_quote", "evidence_start", "evidence_end",
+            "confidence", "statement_type",
+        ):
+            if optional_key in t and t[optional_key] is not None:
+                normalized[optional_key] = t[optional_key]
+        try:
+            key = json.dumps(normalized, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            key = repr(normalized)
+        if key in seen:
+            result.duplicate_count += 1
+            continue
+        seen.add(key)
+
+        result.accepted.append(normalized)
 
     return result
 
@@ -287,6 +348,28 @@ def _find_bad_prop_key(props: Dict) -> Optional[str]:
         safe = re.sub(r'[^\w]', '', str(k))
         if not safe or safe[0].isdigit():
             return str(k)
+    return None
+
+
+def _validate_property_types(props: Dict, property_types: Dict[str, str]) -> Optional[str]:
+    """按 Schema 声明校验属性值类型；未声明类型时保持宽松兼容。"""
+    for key, value in props.items():
+        expected = property_types.get(str(key))
+        if not expected or value is None:
+            continue
+        valid = True
+        if expected == "string":
+            valid = isinstance(value, str)
+        elif expected in {"number", "float"}:
+            valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif expected == "integer":
+            valid = isinstance(value, int) and not isinstance(value, bool)
+        elif expected == "boolean":
+            valid = isinstance(value, bool)
+        elif expected == "list":
+            valid = isinstance(value, list)
+        if not valid:
+            return f"属性 '{key}' 要求类型 {expected}，实际类型为 {type(value).__name__}"
     return None
 
 

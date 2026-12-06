@@ -29,10 +29,18 @@ def sanitize_identifier(identifier: str) -> str:
     return sanitized
 
 
-def sanitize_value(value) -> str:
-    """清理字符串值（移除控制字符；值本身参数化传递，无需转义引号）"""
+def sanitize_value(value):
+    """清理属性值，保留 Neo4j 可直接接收的原生类型。"""
     if value is None:
         return ""
+    if isinstance(value, str):
+        return re.sub(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, list):
+        return [sanitize_value(item) for item in value]
     return re.sub(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', str(value))
 
 
@@ -52,19 +60,46 @@ def generate_upsert_query(triple: dict) -> CypherQuery:
         "tail_name": sanitize_value(triple["tail"]),
     }
 
-    query = f"MERGE (h:{head_type} {{name: $head_name}})"
+    head_id = triple.get("head_canonical_id")
+    tail_id = triple.get("tail_canonical_id")
+    if head_id:
+        params["head_entity_id"] = sanitize_value(head_id)
+        query = f"MERGE (h:{head_type} {{entity_id: $head_entity_id}}) SET h.name = $head_name"
+    else:
+        query = f"MERGE (h:{head_type} {{name: $head_name}})"
 
     head_props = _build_props_clause("h", "head", triple.get("head_properties") or {}, params)
     if head_props:
         query += f" SET {', '.join(head_props)}"
 
-    query += f" MERGE (t:{tail_type} {{name: $tail_name}})"
+    if tail_id:
+        params["tail_entity_id"] = sanitize_value(tail_id)
+        query += f" MERGE (t:{tail_type} {{entity_id: $tail_entity_id}}) SET t.name = $tail_name"
+    else:
+        query += f" MERGE (t:{tail_type} {{name: $tail_name}})"
 
     tail_props = _build_props_clause("t", "tail", triple.get("tail_properties") or {}, params)
     if tail_props:
         query += f" SET {', '.join(tail_props)}"
 
-    query += f" MERGE (h)-[:{relation}]->(t)"
+    relation_property_keys = (
+        "job_id", "document_id", "chunk_index", "evidence_quote",
+        "evidence_start", "evidence_end", "confidence", "statement_type",
+    )
+    has_evidence = any(
+        triple.get(key) is not None
+        for key in ("evidence_quote", "evidence_start", "evidence_end")
+    )
+    relation_properties = {
+        key: sanitize_value(triple[key])
+        for key in relation_property_keys
+        if has_evidence and key in triple and triple[key] is not None
+    }
+    if relation_properties:
+        params["relation_properties"] = relation_properties
+        query += f" MERGE (h)-[r:{relation}]->(t) SET r += $relation_properties"
+    else:
+        query += f" MERGE (h)-[:{relation}]->(t)"
 
     return CypherQuery(query=query, parameters=params)
 

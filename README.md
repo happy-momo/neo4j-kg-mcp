@@ -37,12 +37,16 @@ It is the missing **graph construction** block for the MCP ecosystem:
 
 | Feature | Description |
 |---------|-------------|
-| 🔌 **MCP native** | 8 clean tools; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
+| 🔌 **MCP native** | 9 clean tools; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
 | 🤖 **Agent = engine** | No embedded LLM, no API keys — extraction quality follows your platform's model |
 | 📚 **Multi-format documents** | PDF, DOCX/DOC, XLSX/XLS, TXT — single file, folder batch, or inline text |
 | 📝 **Ontology (Schema) management** | Preset templates + YAML; `validate_schema` returns structured errors the agent can fix iteratively |
 | 🧱 **Enforced constraints** | Entity types, relation types and endpoints are validated against your ontology before writing |
-| 🛡️ **Secure by design** | Parameterized Cypher (injection-safe), sanitized identifiers, read-only query whitelist |
+| 🔢 **Typed properties** | Optional `{name, type}` property declarations preserve strings, numbers, booleans, and lists |
+| 🧹 **Triple de-duplication** | Repeated triples inside a submission are accepted once and reported separately |
+| 🧭 **Entity canonicalization** | Each job resolves entity mentions into persistent canonical IDs and aliases |
+| 📌 **Evidence-aware extraction** | Optional evidence quotes are checked against the submitted chunk and stored with source metadata |
+| 🛡️ **Secure by design** | Parameterized Cypher (injection-safe), sanitized identifiers, read-only query whitelist with LIMIT clamping, optional Bearer auth + ingest path sandbox for HTTP |
 | ⏸️ **Resumable** | Progress persists to disk per job; resume after a crash or server restart |
 | ♻️ **Idempotent writes** | `MERGE` semantics — resuming or re-submitting a chunk never creates duplicate nodes |
 
@@ -104,11 +108,29 @@ No `NEO4J_*` env vars? Still fine — call `configure_neo4j` in the conversation
 
 ### 3. WorkBuddy / Dify / n8n (Streamable HTTP)
 
+> **加固建议**：HTTP 模式会向网络暴露 MCP 接口。生产环境务必设置 `MCP_AUTH_TOKEN`
+> 启用 Bearer 鉴权（未设置时 HTTP 不鉴权，仅适合隔离的本机/可信内网）。监听地址默认
+> 仅绑 `127.0.0.1`，只有显式 `--host 0.0.0.0` 才对外。
+
 ```bash
+# 本地（仅本机可访问）
+python -m kg_mcp.server --http
+
+# 对外暴露（务必先设好 MCP_AUTH_TOKEN）
+export MCP_AUTH_TOKEN=your-secret-token
 python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 ```
 
-Point your platform at: `http://<host>:8765/mcp`
+Point your platform at: `http://<host>:8765/mcp`, and set the connection's
+**Authorization** header to `Bearer <MCP_AUTH_TOKEN>` (Dify / n8n / WorkBuddy
+HTTP integrations all support custom headers).
+
+`start_extraction` 的 `type=path` 默认可读取服务器上**任意受支持路径**。设置
+`MCP_INGEST_ROOT` 后，仅允许读取该根目录下的文件（推荐用于 HTTP 部署）：
+
+```bash
+export MCP_INGEST_ROOT=/var/lib/neo4j-kg/ingest
+```
 
 ### Environment variables
 
@@ -117,12 +139,14 @@ Point your platform at: `http://<host>:8765/mcp`
 | `NEO4J_URI` | `bolt://localhost:7687` | Neo4j Bolt address |
 | `NEO4J_USER` | `neo4j` | Username |
 | `NEO4J_PASSWORD` | — | Password (optional if calling `configure_neo4j`) |
+| `MCP_AUTH_TOKEN` | — | **HTTP only.** If set, Streamable HTTP requests must send `Authorization: Bearer <token>`, else 401. stdio unaffected |
+| `MCP_INGEST_ROOT` | — | If set, `start_extraction` path/folder inputs are restricted to files under this root (path sandbox) |
 
 Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 
 ---
 
-## Tools (8)
+## Tools (9)
 
 | Tool | Purpose |
 |------|---------|
@@ -131,9 +155,10 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 | `validate_schema` | Validate ontology YAML; return structured errors for agent iteration |
 | `start_extraction` | Parse the document, chunk it, return chunk 0 + instructions |
 | `submit_triples` | Validate & write a chunk's triples; return the next chunk |
+| `resubmit_triples` | Re-submit rejected/fixed triples; revalidates & writes without moving chunk progress |
 | `get_job_status` | Query job progress |
 | `resume_extraction` | Resume a job from its first unfinished chunk |
-| `query_graph` | Read-only Cypher query (whitelist: MATCH/RETURN/WITH/ORDER BY/LIMIT) |
+| `query_graph` | Read-only Cypher query (whitelist: MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* system calls, LIMIT clamped) |
 
 ### Sample schema (ontology) YAML
 
@@ -148,6 +173,35 @@ relationships:
   - {head: Person, relation: worksAt, tail: Company}
   - {head: Person, relation: develops, tail: Product}
 ```
+
+### Canonical entities and evidence
+
+For stronger cross-chunk consistency, `submit_triples` can include canonical entity
+and evidence fields:
+
+```json
+{
+  "head": "张三",
+  "head_type": "Person",
+  "head_canonical_id": "person:zhang-san",
+  "relation": "worksAt",
+  "tail": "ACME",
+  "tail_type": "Company",
+  "tail_canonical_id": "company:acme",
+  "head_properties": {},
+  "tail_properties": {},
+  "evidence_quote": "张三在 ACME 工作",
+  "evidence_start": 120,
+  "evidence_end": 129,
+  "confidence": 0.95,
+  "statement_type": "explicit"
+}
+```
+
+Canonical IDs and aliases are persisted per extraction job. The server also records
+the document hash, chunk index, evidence quote and offsets on Neo4j relationship
+properties. A quote that is not present in the submitted chunk is rejected as
+`semantic_rejected`.
 
 ---
 

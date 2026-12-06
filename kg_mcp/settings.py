@@ -30,6 +30,18 @@ def get_env_neo4j_target() -> Neo4jTarget | None:
     return Neo4jTarget(uri=uri, user=user, password=password)
 
 
+def get_auth_token() -> str | None:
+    """HTTP 模式的 Bearer 鉴权令牌；未设置则 HTTP 不鉴权（向后兼容）"""
+    token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    return token or None
+
+
+def get_ingest_root() -> str | None:
+    """文档读取沙箱根目录；未设置则路径沙箱不生效（允许读取任意路径）"""
+    root = os.environ.get("MCP_INGEST_ROOT", "").strip()
+    return root or None
+
+
 def get_data_dir() -> Path:
     """Job 进度数据目录（包目录下的 .data/jobs）"""
     data_dir = Path(__file__).parent.parent / ".data" / "jobs"

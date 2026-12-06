@@ -5,6 +5,7 @@
 保持语义完整性），并做了一处适配：清洗正则保留更多标点，避免把英文句子结构破坏。
 """
 
+import os
 import re
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -50,9 +51,13 @@ def load_and_chunk(document: dict, max_chunk_size: int = 2000,
 
     elif doc_type == "folder":
         folder = document.get("path", "")
-        if not Path(folder).is_dir():
+        folder_path = Path(folder)
+        if not folder_path.is_dir():
             return [], f"文件夹不存在: {folder}"
-        return _load_folder(Path(folder), max_chunk_size, min_chunk_size)
+        sandbox_err = _check_sandbox(folder_path)
+        if sandbox_err:
+            return [], sandbox_err
+        return _load_folder(folder_path, max_chunk_size, min_chunk_size)
 
     else:
         return [], f"不支持的 document.type: {doc_type!r}（可用: path / text / folder）"
@@ -64,8 +69,23 @@ def load_and_chunk(document: dict, max_chunk_size: int = 2000,
     return chunks, None
 
 
+def _check_sandbox(path: Path) -> Optional[str]:
+    """若设置了 MCP_INGEST_ROOT，则要求路径必须落在该根目录之下（沙箱）"""
+    root_str = os.environ.get("MCP_INGEST_ROOT", "").strip()
+    if not root_str:
+        return None
+    root = Path(root_str).resolve()
+    try:
+        path.resolve().relative_to(root)
+        return None
+    except ValueError:
+        return (
+            f"仅允许读取 MCP_INGEST_ROOT 下的文件（已配置: {root}）"
+        )
+
+
 def _validate_path(path_str: str) -> Optional[str]:
-    """路径安全与存在性校验"""
+    """路径安全与存在性校验（含 MCP_INGEST_ROOT 沙箱，若配置）"""
     if not path_str:
         return "path 不能为空"
     p = Path(path_str)
@@ -75,6 +95,9 @@ def _validate_path(path_str: str) -> Optional[str]:
         return f"路径是文件夹，请使用 type=folder 或指定具体文件: {path_str}"
     if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
         return f"不支持的文件格式 {p.suffix!r}（支持: {sorted(SUPPORTED_EXTENSIONS)}）"
+    sandbox_err = _check_sandbox(p)
+    if sandbox_err:
+        return sandbox_err
     if p.stat().st_size > MAX_PATH_BYTES:
         return f"文件过大（>{MAX_PATH_BYTES // 1024 // 1024}MB）: {path_str}"
     return None
@@ -164,12 +187,15 @@ def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
 
     相比主项目版本：清洗时保留中英文标点（英文句号/逗号等），避免破坏英文语义。
     """
-    # 预处理：清理特殊符号，保留中英文常用标点与换行
-    cleaned = re.sub(r'[^一-龥a-zA-Z0-9\s，。：；！？,.;:!?"\'（）()\[\]—-]', '', text)
+    # 预处理：仅去除控制字符，保留实体关键字符（/ . : @ _ % + - 和货币符号等）。
+    # 早期版本用白名单剥离特殊符号，会把 GLM-4→GLM4、SKU_123→SKU123、URL 与邮箱
+    # 删得残缺，损害型号/SKU/电话等知识图谱高价值实体——改为保守清洗。
+    cleaned = re.sub(r'[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]', '', text)
     cleaned = re.sub(r'[ \t]+', ' ', cleaned)
     cleaned = re.sub(r'\n{2,}', '\n', cleaned).strip()
 
-    if not cleaned:
+    # 纯噪声（无字母/数字/汉字）视为空文档
+    if not re.search(r'[a-zA-Z0-9一-龥]', cleaned):
         return []
 
     if len(cleaned) <= max_chunk_size:
