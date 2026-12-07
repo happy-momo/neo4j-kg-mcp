@@ -1,9 +1,10 @@
 """
 Neo4j-Graph-MCP Server 入口
 
-8 个 tools，全部为 Agent 显式调用的显式接口：
+12 个 tools，全部为 Agent 显式调用的显式接口：
 - configure_neo4j       连接配置（env 已配置时可选）
-- list_schema_templates 内置 Schema 模板
+- list_schema_templates 内置 Schema 模板摘要（全文用 get_schema_template）
+- get_schema_template   按名获取内置模板完整 YAML
 - validate_schema       Schema 校验（错误清单回流供 Agent 迭代）
 - start_extraction      开始抽取：解析分块，返回第一块 + 抽取指令
 - submit_triples        提交三元组：校验（拒绝原因回流）→ 写入 → 返回下一块
@@ -22,7 +23,6 @@ Neo4j-Graph-MCP Server 入口
 import argparse
 import hashlib
 import logging
-import os
 import re
 import sys
 import time
@@ -32,10 +32,14 @@ from typing import Optional
 # 保证以 `python -m kg_mcp.server` 或脚本方式运行时包可导入
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
 
-from kg_mcp.settings import Neo4jTarget, get_auth_token, get_env_neo4j_target
+from kg_mcp.cypher import generate_batch_queries
+from kg_mcp.doc_loader import load_and_chunk
+from kg_mcp.entity_similarity import similar
+from kg_mcp.extraction_store import extraction_store
+from kg_mcp.graph_store import graph_store
 from kg_mcp.schema_manager import (
     SCHEMA_TEMPLATES,
     SchemaValidationError,
@@ -43,11 +47,7 @@ from kg_mcp.schema_manager import (
     parse_and_validate_schema,
     validate_triples,
 )
-from kg_mcp.doc_loader import load_and_chunk
-from kg_mcp.cypher import generate_batch_queries
-from kg_mcp.entity_similarity import similar
-from kg_mcp.graph_store import graph_store
-from kg_mcp.extraction_store import extraction_store
+from kg_mcp.settings import Neo4jTarget, get_auth_token, get_env_neo4j_target
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("kg_mcp")
@@ -280,11 +280,40 @@ def configure_neo4j(uri: str, user: str, password: str) -> str:
 
 @mcp.tool()
 def list_schema_templates() -> str:
-    """列出内置 Schema 模板（含完整 YAML 和适用场景说明）。"""
-    lines = []
+    """列出内置 Schema 模板摘要（名称/适用场景/实体与关系数量）。
+
+    完整 YAML 用 get_schema_template(name) 按需获取。
+    """
+    import json
+
+    import yaml as _yaml
+
+    out = []
     for name, tpl in SCHEMA_TEMPLATES.items():
-        lines.append(f"### {name}\n{tpl['description']}\n```yaml\n{tpl['yaml']}```")
-    return "\n\n".join(lines)
+        data = _yaml.safe_load(tpl["yaml"]) or {}
+        out.append({
+            "name": name,
+            "description": tpl["description"],
+            "entity_types": len(data.get("entities", [])),
+            "relationships": len(data.get("relationships", [])),
+        })
+    return json.dumps({
+        "templates": out,
+        "hint": "调用 get_schema_template(name) 获取完整 YAML",
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_schema_template(name: str) -> str:
+    """获取指定内置 Schema 模板的完整 YAML（先经 validate_schema 校验后用于 start_extraction）。
+
+    Args:
+        name: list_schema_templates 返回的模板名
+    """
+    yaml_text = get_template_yaml(name)
+    if yaml_text is None:
+        return f"未知模板: {name!r}。可用模板: {list(SCHEMA_TEMPLATES.keys())}"
+    return yaml_text
 
 
 @mcp.tool()
@@ -375,161 +404,164 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
     if err:
         return err
 
-    job = extraction_store.load_job(job_id)
-    if job is None:
-        return f"任务不存在: {job_id}"
-
-    if chunk_index in job.completed:
-        # 幂等：重复提交直接推进
-        nxt = job.pending_chunks()
-        payload = _next_chunk_payload(job, nxt[0]) if nxt else None
-        return json.dumps({
-            "note": f"块 {chunk_index} 已提交过（MERGE 幂等，未重复录入）",
-            "chunks_remaining": len(nxt),
-            **({"next_chunk": payload} if payload else {"state": "finished"}),
-        }, ensure_ascii=False)
-
-    if not (0 <= chunk_index < job.total_chunks):
-        return f"chunk_index 越界: 0 <= {chunk_index} < {job.total_chunks}"
-
     if not isinstance(triples, list):
         return "triples 必须是数组（本块无内容时传 []）"
 
-    # 校验三元组
-    schema_obj = parse_and_validate_schema(job.schema_yaml)
-    validation = validate_triples(triples, schema_obj)
+    # 任务级文件锁：HTTP 模式下多客户端并发提交同一 job 时互斥，
+    # 防止 job.json 读-改-写互相覆盖；入锁后重新加载最新状态
+    with extraction_store.job_lock(job_id):
+        job = extraction_store.load_job(job_id)
+        if job is None:
+            return f"任务不存在: {job_id}"
 
-    chunk_text = job.chunk_texts[chunk_index]
-    evidence_items = []
-    semantic_pending = []
-    semantic_rejected = []
-    resolved_triples = []
+        if chunk_index in job.completed:
+            # 幂等：重复提交直接推进
+            nxt = job.pending_chunks()
+            payload = _next_chunk_payload(job, nxt[0]) if nxt else None
+            return json.dumps({
+                "note": f"块 {chunk_index} 已提交过（MERGE 幂等，未重复录入）",
+                "chunks_remaining": len(nxt),
+                **({"next_chunk": payload} if payload else {"state": "finished"}),
+            }, ensure_ascii=False)
 
-    for triple in validation.accepted:
-        head = extraction_store.resolve_entity(
-            job,
-            triple["head_type"],
-            triple["head"],
-            triple.get("head_canonical_id"),
-        )
-        tail = extraction_store.resolve_entity(
-            job,
-            triple["tail_type"],
-            triple["tail"],
-            triple.get("tail_canonical_id"),
-        )
-        triple["head_canonical_id"] = head["entity_id"]
-        triple["tail_canonical_id"] = tail["entity_id"]
-        triple["job_id"] = job.job_id
-        triple["document_id"] = job.document_id
-        triple["chunk_index"] = chunk_index
+        if not (0 <= chunk_index < job.total_chunks):
+            return f"chunk_index 越界: 0 <= {chunk_index} < {job.total_chunks}"
 
-        evidence_quote = triple.pop("evidence_quote", None)
-        evidence_start = triple.pop("evidence_start", None)
-        evidence_end = triple.pop("evidence_end", None)
-        confidence = triple.pop("confidence", None)
-        statement_type = triple.pop("statement_type", None)
+        # 校验三元组
+        schema_obj = parse_and_validate_schema(job.schema_yaml)
+        validation = validate_triples(triples, schema_obj)
 
-        if evidence_quote:
-            quote_position = chunk_text.find(str(evidence_quote))
-            if quote_position < 0:
-                semantic_rejected.append({
-                    "triple": triple,
-                    "reason": "证据原文不属于当前 chunk",
+        chunk_text = job.chunk_texts[chunk_index]
+        evidence_items = []
+        semantic_pending = []
+        semantic_rejected = []
+        resolved_triples = []
+
+        for triple in validation.accepted:
+            head = extraction_store.resolve_entity(
+                job,
+                triple["head_type"],
+                triple["head"],
+                triple.get("head_canonical_id"),
+            )
+            tail = extraction_store.resolve_entity(
+                job,
+                triple["tail_type"],
+                triple["tail"],
+                triple.get("tail_canonical_id"),
+            )
+            triple["head_canonical_id"] = head["entity_id"]
+            triple["tail_canonical_id"] = tail["entity_id"]
+            triple["job_id"] = job.job_id
+            triple["document_id"] = job.document_id
+            triple["chunk_index"] = chunk_index
+
+            evidence_quote = triple.pop("evidence_quote", None)
+            evidence_start = triple.pop("evidence_start", None)
+            evidence_end = triple.pop("evidence_end", None)
+            confidence = triple.pop("confidence", None)
+            statement_type = triple.pop("statement_type", None)
+
+            if evidence_quote:
+                quote_position = chunk_text.find(str(evidence_quote))
+                if quote_position < 0:
+                    semantic_rejected.append({
+                        "triple": triple,
+                        "reason": "证据原文不属于当前 chunk",
+                    })
+                    continue
+                if evidence_start is None:
+                    evidence_start = quote_position
+                if evidence_end is None:
+                    evidence_end = evidence_start + len(str(evidence_quote))
+            else:
+                semantic_pending.append(triple)
+
+            if evidence_quote:
+                triple["evidence_quote"] = evidence_quote
+                triple["evidence_start"] = evidence_start
+                triple["evidence_end"] = evidence_end
+                triple["confidence"] = confidence if confidence is not None else 1.0
+                triple["statement_type"] = statement_type or "explicit"
+                evidence_id = hashlib.sha256(
+                    f"{job.document_id}:{chunk_index}:{evidence_quote}".encode("utf-8")
+                ).hexdigest()[:16]
+                evidence_items.append({
+                    "evidence_id": evidence_id,
+                    "job_id": job.job_id,
+                    "document_id": job.document_id,
+                    "chunk_index": chunk_index,
+                    "quote": evidence_quote,
+                    "start": evidence_start,
+                    "end": evidence_end,
+                    "confidence": triple["confidence"],
+                    "statement_type": triple["statement_type"],
                 })
-                continue
-            if evidence_start is None:
-                evidence_start = quote_position
-            if evidence_end is None:
-                evidence_end = evidence_start + len(str(evidence_quote))
+
+            resolved_triples.append(triple)
+
+        # 跨块规范化去重：同一规范实体、关系、属性只写入一次。
+        new_triples = []
+        for triple in resolved_triples:
+            key = extraction_store.triple_key(triple)
+            if key not in job.triple_registry:
+                new_triples.append(triple)
+
+        recorded_duplicate_count = sum(
+            1 for triple in resolved_triples
+            if extraction_store.triple_key(triple) in job.triple_registry
+        )
+        # 写入 Neo4j（单块事务批）
+        write_errors = []
+        if new_triples:
+            for batch in generate_batch_queries(new_triples, batch_size=50):
+                ok_count, errs = graph_store.write_triples(batch)
+                write_errors.extend(errs)
+
+        new_count = 0
+        if not write_errors:
+            new_count = extraction_store.record_submission(
+                job,
+                chunk_index,
+                resolved_triples,
+                validation.duplicate_count,
+                len(validation.rejected) + len(semantic_rejected),
+                evidence_items,
+            )
+
+        # 记录进度
+        extraction_store.mark_chunk_done(
+            job, chunk_index, new_count, len(validation.rejected) + len(semantic_rejected)
+        )
+
+        # 组装响应
+        response = {
+            "accepted": len(resolved_triples),
+            "duplicate_count": validation.duplicate_count + recorded_duplicate_count,
+            "new_triples": new_count,
+            "semantic_pending": semantic_pending,
+            "semantic_rejected": semantic_rejected,
+            "rejected": [
+                {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+            ] + [
+                item for item in semantic_rejected
+            ],
+            "write_errors": write_errors,
+            "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
+        }
+        nxt = job.pending_chunks()
+        response["chunks_remaining"] = len(nxt)
+        if nxt:
+            response["next_chunk"] = _next_chunk_payload(job, nxt[0])
+            response["next_step"] = (
+                "根据 rejected 中的 reason 修正三元组可随下一块重新提交；"
+                f"抽取 next_chunk 后调用 submit_triples(job_id, {nxt[0]}, triples)"
+            )
         else:
-            semantic_pending.append(triple)
+            response["state"] = "finished"
+            response["summary"] = job.summary()
 
-        if evidence_quote:
-            triple["evidence_quote"] = evidence_quote
-            triple["evidence_start"] = evidence_start
-            triple["evidence_end"] = evidence_end
-            triple["confidence"] = confidence if confidence is not None else 1.0
-            triple["statement_type"] = statement_type or "explicit"
-            evidence_id = hashlib.sha256(
-                f"{job.document_id}:{chunk_index}:{evidence_quote}".encode("utf-8")
-            ).hexdigest()[:16]
-            evidence_items.append({
-                "evidence_id": evidence_id,
-                "job_id": job.job_id,
-                "document_id": job.document_id,
-                "chunk_index": chunk_index,
-                "quote": evidence_quote,
-                "start": evidence_start,
-                "end": evidence_end,
-                "confidence": triple["confidence"],
-                "statement_type": triple["statement_type"],
-            })
-
-        resolved_triples.append(triple)
-
-    # 跨块规范化去重：同一规范实体、关系、属性只写入一次。
-    new_triples = []
-    for triple in resolved_triples:
-        key = extraction_store.triple_key(triple)
-        if key not in job.triple_registry:
-            new_triples.append(triple)
-
-    recorded_duplicate_count = sum(
-        1 for triple in resolved_triples
-        if extraction_store.triple_key(triple) in job.triple_registry
-    )
-    # 写入 Neo4j（单块事务批）
-    write_errors = []
-    if new_triples:
-        for batch in generate_batch_queries(new_triples, batch_size=50):
-            ok_count, errs = graph_store.write_triples(batch)
-            write_errors.extend(errs)
-
-    new_count = 0
-    if not write_errors:
-        new_count = extraction_store.record_submission(
-            job,
-            chunk_index,
-            resolved_triples,
-            validation.duplicate_count,
-            len(validation.rejected) + len(semantic_rejected),
-            evidence_items,
-        )
-
-    # 记录进度
-    extraction_store.mark_chunk_done(
-        job, chunk_index, new_count, len(validation.rejected) + len(semantic_rejected)
-    )
-
-    # 组装响应
-    response = {
-        "accepted": len(resolved_triples),
-        "duplicate_count": validation.duplicate_count + recorded_duplicate_count,
-        "new_triples": new_count,
-        "semantic_pending": semantic_pending,
-        "semantic_rejected": semantic_rejected,
-        "rejected": [
-            {"triple": r.triple, "reason": r.reason} for r in validation.rejected
-        ] + [
-            item for item in semantic_rejected
-        ],
-        "write_errors": write_errors,
-        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
-    }
-    nxt = job.pending_chunks()
-    response["chunks_remaining"] = len(nxt)
-    if nxt:
-        response["next_chunk"] = _next_chunk_payload(job, nxt[0])
-        response["next_step"] = (
-            "根据 rejected 中的 reason 修正三元组可随下一块重新提交；"
-            f"抽取 next_chunk 后调用 submit_triples(job_id, {nxt[0]}, triples)"
-        )
-    else:
-        response["state"] = "finished"
-        response["summary"] = job.summary()
-
-    return json.dumps(response, ensure_ascii=False)
+        return json.dumps(response, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -542,7 +574,8 @@ def resubmit_triples(job_id: str, triples: list) -> str:
 
     Args:
         job_id: start_extraction 返回的任务 ID
-        triples: 三元组数组，字段同 submit_triples（head/head_type/head_properties/relation/tail/tail_type/tail_properties）
+        triples: 三元组数组，字段同 submit_triples
+                 （head/head_type/head_properties/relation/tail/tail_type/tail_properties）
     """
     import json
 
@@ -550,61 +583,63 @@ def resubmit_triples(job_id: str, triples: list) -> str:
     if err:
         return err
 
-    job = extraction_store.load_job(job_id)
-    if job is None:
-        return f"任务不存在: {job_id}"
-
     if not isinstance(triples, list):
         return "triples 必须是数组（无待重提内容时传 []）"
 
-    # 重新校验三元组（同样支持 rejected 原因回流）
-    schema_obj = parse_and_validate_schema(job.schema_yaml)
-    validation = validate_triples(triples, schema_obj)
+    # 任务级文件锁（同 submit_triples）
+    with extraction_store.job_lock(job_id):
+        job = extraction_store.load_job(job_id)
+        if job is None:
+            return f"任务不存在: {job_id}"
 
-    resolved_triples = []
-    for triple in validation.accepted:
-        head = extraction_store.resolve_entity(
-            job, triple["head_type"], triple["head"], triple.get("head_canonical_id")
-        )
-        tail = extraction_store.resolve_entity(
-            job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id")
-        )
-        triple["head_canonical_id"] = head["entity_id"]
-        triple["tail_canonical_id"] = tail["entity_id"]
-        triple["job_id"] = job.job_id
-        triple["document_id"] = job.document_id
-        resolved_triples.append(triple)
+        # 重新校验三元组（同样支持 rejected 原因回流）
+        schema_obj = parse_and_validate_schema(job.schema_yaml)
+        validation = validate_triples(triples, schema_obj)
 
-    new_triples = [
-        triple for triple in resolved_triples
-        if extraction_store.triple_key(triple) not in job.triple_registry
-    ]
-    for triple in new_triples:
-        key = extraction_store.triple_key(triple)
-        job.triple_registry[key] = {"triple": triple, "sources": ["resubmit"]}
-    extraction_store._save(job)
+        resolved_triples = []
+        for triple in validation.accepted:
+            head = extraction_store.resolve_entity(
+                job, triple["head_type"], triple["head"], triple.get("head_canonical_id")
+            )
+            tail = extraction_store.resolve_entity(
+                job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id")
+            )
+            triple["head_canonical_id"] = head["entity_id"]
+            triple["tail_canonical_id"] = tail["entity_id"]
+            triple["job_id"] = job.job_id
+            triple["document_id"] = job.document_id
+            resolved_triples.append(triple)
 
-    # 写入 Neo4j（单块事务批）——注意：不 mark_chunk_done，不改变块进度
-    write_errors = []
-    if new_triples:
-        for batch in generate_batch_queries(new_triples, batch_size=50):
-            ok_count, errs = graph_store.write_triples(batch)
-            write_errors.extend(errs)
+        new_triples = [
+            triple for triple in resolved_triples
+            if extraction_store.triple_key(triple) not in job.triple_registry
+        ]
+        for triple in new_triples:
+            key = extraction_store.triple_key(triple)
+            job.triple_registry[key] = {"triple": triple, "sources": ["resubmit"]}
+        extraction_store._save(job)
 
-    response = {
-        "accepted": validation.accepted_count,
-        "duplicate_count": validation.duplicate_count,
-        "rejected": [
-            {"triple": r.triple, "reason": r.reason} for r in validation.rejected
-        ],
-        "write_errors": write_errors,
-        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
-        "note": (
-            "本次重写不计入块进度；已接受的写入库（MERGE 幂等），"
-            "仍有拒绝的按 reason 修正后可再次 resubmit_triples"
-        ),
-    }
-    return json.dumps(response, ensure_ascii=False)
+        # 写入 Neo4j（单块事务批）——注意：不 mark_chunk_done，不改变块进度
+        write_errors = []
+        if new_triples:
+            for batch in generate_batch_queries(new_triples, batch_size=50):
+                ok_count, errs = graph_store.write_triples(batch)
+                write_errors.extend(errs)
+
+        response = {
+            "accepted": validation.accepted_count,
+            "duplicate_count": validation.duplicate_count,
+            "rejected": [
+                {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+            ],
+            "write_errors": write_errors,
+            "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
+            "note": (
+                "本次重写不计入块进度；已接受的写入库（MERGE 幂等），"
+                "仍有拒绝的按 reason 修正后可再次 resubmit_triples"
+            ),
+        }
+        return json.dumps(response, ensure_ascii=False)
 
 
 # ==================== 4. 任务管理 ====================
@@ -665,22 +700,24 @@ def confirm_entities(job_id: str, entity_ids: list) -> str:
     """
     import json
 
-    job = extraction_store.load_job(job_id)
-    if job is None:
-        return f"任务不存在: {job_id}"
-    if not isinstance(entity_ids, list) or not entity_ids:
-        return "entity_ids 必须是非空数组"
+    # 任务级文件锁（同 submit_triples）；任务存在性优先于参数校验（保持既有报错优先级）
+    with extraction_store.job_lock(job_id):
+        job = extraction_store.load_job(job_id)
+        if job is None:
+            return f"任务不存在: {job_id}"
+        if not isinstance(entity_ids, list) or not entity_ids:
+            return "entity_ids 必须是非空数组"
 
-    confirmed = 0
-    for eid in entity_ids:
-        if extraction_store.confirm_distinct(job, str(eid)):
-            confirmed += 1
-    remaining = extraction_store.collect_disambiguation_candidates(job)
-    return json.dumps({
-        "confirmed": confirmed,
-        "pending_disambiguation": len(remaining),
-        "disambiguation_candidates": remaining,
-    }, ensure_ascii=False)
+        confirmed = 0
+        for eid in entity_ids:
+            if extraction_store.confirm_distinct(job, str(eid)):
+                confirmed += 1
+        remaining = extraction_store.collect_disambiguation_candidates(job)
+        return json.dumps({
+            "confirmed": confirmed,
+            "pending_disambiguation": len(remaining),
+            "disambiguation_candidates": remaining,
+        }, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -702,48 +739,50 @@ def merge_entities(job_id: str, source_entity_id: str, target_entity_id: str) ->
     if err:
         return err
 
-    job = extraction_store.load_job(job_id)
-    if job is None:
-        return f"任务不存在: {job_id}"
+    # 任务级文件锁（同 submit_triples）
+    with extraction_store.job_lock(job_id):
+        job = extraction_store.load_job(job_id)
+        if job is None:
+            return f"任务不存在: {job_id}"
 
-    source = job.entity_registry.get(source_entity_id)
-    target = job.entity_registry.get(target_entity_id)
-    if not source or not target:
-        return json.dumps({"error": "实体不存在", "merged": False}, ensure_ascii=False)
-    if source_entity_id == target_entity_id:
-        return json.dumps({"error": "source 与 target 相同", "merged": False}, ensure_ascii=False)
-    if source.get("type") != target.get("type"):
+        source = job.entity_registry.get(source_entity_id)
+        target = job.entity_registry.get(target_entity_id)
+        if not source or not target:
+            return json.dumps({"error": "实体不存在", "merged": False}, ensure_ascii=False)
+        if source_entity_id == target_entity_id:
+            return json.dumps({"error": "source 与 target 相同", "merged": False}, ensure_ascii=False)
+        if source.get("type") != target.get("type"):
+            return json.dumps({
+                "error": f"类型不同: {source.get('type')} vs {target.get('type')}",
+                "merged": False,
+            }, ensure_ascii=False)
+
+        # 1) 图层合并（失败则中止，registry 保持不变）
+        ok, msg = graph_store.merge_entity_nodes(source_entity_id, target_entity_id)
+        if not ok:
+            return json.dumps({"error": f"图合并失败: {msg}", "merged": False}, ensure_ascii=False)
+
+        # 2) registry 合并：name/aliases 收编，删除 source
+        target.setdefault("aliases", [])
+        if source.get("name") and source["name"] not in target["aliases"] \
+                and source["name"] != target["name"]:
+            target["aliases"].append(source["name"])
+        for alias in source.get("aliases", []):
+            if alias not in target["aliases"] and alias != target["name"]:
+                target["aliases"].append(alias)
+        target["status"] = "confirmed"
+        del job.entity_registry[source_entity_id]
+        job.updated_at = time.time()
+        extraction_store._save(job)
+
+        remaining = extraction_store.collect_disambiguation_candidates(job)
         return json.dumps({
-            "error": f"类型不同: {source.get('type')} vs {target.get('type')}",
-            "merged": False,
+            "merged": True,
+            "target_entity_id": target_entity_id,
+            "target_aliases": target["aliases"],
+            "pending_disambiguation": len(remaining),
+            "disambiguation_candidates": remaining,
         }, ensure_ascii=False)
-
-    # 1) 图层合并（失败则中止，registry 保持不变）
-    ok, msg = graph_store.merge_entity_nodes(source_entity_id, target_entity_id)
-    if not ok:
-        return json.dumps({"error": f"图合并失败: {msg}", "merged": False}, ensure_ascii=False)
-
-    # 2) registry 合并：name/aliases 收编，删除 source
-    target.setdefault("aliases", [])
-    if source.get("name") and source["name"] not in target["aliases"] \
-            and source["name"] != target["name"]:
-        target["aliases"].append(source["name"])
-    for alias in source.get("aliases", []):
-        if alias not in target["aliases"] and alias != target["name"]:
-            target["aliases"].append(alias)
-    target["status"] = "confirmed"
-    del job.entity_registry[source_entity_id]
-    job.updated_at = time.time()
-    extraction_store._save(job)
-
-    remaining = extraction_store.collect_disambiguation_candidates(job)
-    return json.dumps({
-        "merged": True,
-        "target_entity_id": target_entity_id,
-        "target_aliases": target["aliases"],
-        "pending_disambiguation": len(remaining),
-        "disambiguation_candidates": remaining,
-    }, ensure_ascii=False)
 
 
 # ==================== 5. 图查询 ====================
@@ -769,6 +808,68 @@ def query_graph(cypher: str, limit: int = 100) -> str:
         return f"查询失败: {err}"
 
     return json.dumps({"count": len(records), "records": records}, ensure_ascii=False, default=str)
+
+
+# ==================== 6. MCP Resources ====================
+
+@mcp.resource("kg://jobs", mime_type="application/json")
+def jobs_resource() -> str:
+    """全部抽取任务的摘要列表（JSON）"""
+    import json
+    return json.dumps(extraction_store.list_jobs(), ensure_ascii=False)
+
+
+@mcp.resource("kg://jobs/{job_id}", mime_type="application/json")
+def job_resource(job_id: str) -> str:
+    """单个抽取任务的进度摘要（JSON）"""
+    import json
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return json.dumps({"error": f"任务不存在: {job_id}"}, ensure_ascii=False)
+    return json.dumps(job.summary(), ensure_ascii=False)
+
+
+@mcp.resource("kg://schema-templates", mime_type="application/json")
+def schema_templates_resource() -> str:
+    """内置 Schema 模板摘要列表（JSON），全文见 kg://schema-templates/{name}"""
+    import json
+
+    import yaml as _yaml
+
+    out = []
+    for name, tpl in SCHEMA_TEMPLATES.items():
+        data = _yaml.safe_load(tpl["yaml"]) or {}
+        out.append({
+            "name": name,
+            "description": tpl["description"],
+            "entity_types": len(data.get("entities", [])),
+            "relationships": len(data.get("relationships", [])),
+            "uri": f"kg://schema-templates/{name}",
+        })
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.resource("kg://schema-templates/{name}", mime_type="text/yaml")
+def schema_template_resource(name: str) -> str:
+    """指定内置 Schema 模板的完整 YAML"""
+    yaml_text = get_template_yaml(name)
+    if yaml_text is None:
+        return f"未知模板: {name!r}。可用: {list(SCHEMA_TEMPLATES.keys())}"
+    return yaml_text
+
+
+# ==================== 7. MCP Prompts ====================
+
+@mcp.prompt(title="KG 抽取指令")
+def kg_extraction_prompt(schema_yaml: str, focus: str = "") -> str:
+    """生成知识三元组抽取指令（内嵌 Schema 约束），可用 focus 附加聚焦要求。"""
+    schema, err = _resolve_schema(schema_yaml)
+    if err:
+        return f"Schema 无效，请先修正：\n{err}"
+    instructions = _build_extraction_instructions(schema)
+    if focus:
+        instructions += f"\n\n聚焦要求：{focus}"
+    return instructions
 
 
 # ==================== 启动 ====================

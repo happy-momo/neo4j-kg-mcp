@@ -11,6 +11,5 @@ venv/
 .data/
 *.log
 
-# 测试与验证脚本（不入库；e2e/隔离脚本含本地 Neo4j 凭据）
-tests/
+# 本地草稿脚本（不入库；测试已入库到 tests/）
 scripts/

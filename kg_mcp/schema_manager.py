@@ -10,9 +10,10 @@ Schema（元数据/本体）管理与校验
 
 import json
 import re
-import yaml
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
+
+import yaml
 
 
 @dataclass

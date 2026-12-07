@@ -6,6 +6,7 @@ python-docx>=0.8.11
 pandas>=2.0.0
 openpyxl>=3.1.0
 pyyaml>=6.0.1
+filelock>=3.12         # 任务级文件锁（HTTP 多客户端并发写保护）
 
 # 开发/测试
 pytest>=7.0
