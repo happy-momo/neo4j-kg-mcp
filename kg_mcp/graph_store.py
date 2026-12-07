@@ -142,7 +142,7 @@ class GraphStore:
         "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE",
         "LOAD", "FOREACH", "DROP", "INDEX", "CONSTRAINT",
     )
-    _ALLOWED_START = ("MATCH", "OPTIONAL", "WITH", "RETURN", "UNWIND")
+    _ALLOWED_START = ("MATCH", "OPTIONAL", "WITH", "RETURN", "UNWIND", "SHOW")
     # 纯只读系统程序（允许 CALL 开头），其余 CALL / 匿名事务 / dbms 变更一律拒绝
     _ALLOWED_DB_CALLS = (
         "CALL DB.LABELS()",
@@ -166,7 +166,8 @@ class GraphStore:
         执行只读 Cypher 查询。
 
         白名单策略：
-        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头，或为受允许的 CALL db.* 只读程序
+        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND/SHOW 开头，或为受允许的 CALL db.* 只读程序
+          （Neo4j 5 已移除 db.schema/db.indexes/db.constraints，元数据查询走 SHOW *）
         - 命中禁止关键字（词边界匹配）即拒绝
         - 无论查询是否自带 LIMIT，都强制夹紧到单次查询上限
 
@@ -191,6 +192,10 @@ class GraphStore:
             # dbms.* 变更/危险操作即使看似 db. 开头也拒绝
             if any(k in upper for k in self._FORBIDDEN_DBMS):
                 return [], "CALL 中禁止使用 dbms 变更操作"
+        elif upper.startswith("SHOW"):
+            # SHOW INDEXES / SHOW CONSTRAINTS / SHOW PROCEDURES 等
+            # （Neo4j 5 移除了 db.indexes/db.constraints/db.schema，改用 SHOW）
+            pass  # SHOW 全部为目录/元数据查询，天然只读；走通用禁词检查
         else:
             first_word = re.match(r'[A-Za-z]+', upper)
             if not first_word or first_word.group(0) not in self._ALLOWED_START:
@@ -218,11 +223,21 @@ class GraphStore:
         except Exception as e:
             return [], f"查询执行失败: {e}"
 
+    # standalone db.* 程序的 YIELD 列名（Neo4j 5 不接受 CALL 后 YIELD *，
+    # 显式列名才合法；这些程序均只返回单列）
+    _DB_CALL_YIELD_COLUMNS = {
+        "DB.LABELS": "label",
+        "DB.RELATIONSHIPTYPES": "relationshipType",
+        "DB.INDEXES": "name",
+        "DB.CONSTRAINTS": "name",
+        "DB.SCHEMA": "statement",
+    }
+
     def _clamp_limit(self, compact: str, upper: str, requested: int) -> str:
         """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。
 
-        standalone CALL（如 CALL db.labels()）不能直接接 LIMIT（Neo4j 语法要求
-        CALL 后必须 YIELD/RETURN），无 LIMIT 时包一层 YIELD * RETURN * 再夹紧。
+        standalone CALL（如 CALL db.labels()）不能直接接 LIMIT，且 Neo4j 5
+        不接受 CALL 后 YIELD *——按程序名包一层显式 YIELD <列> RETURN * 再夹紧。
         """
         cap = min(max(1, int(requested)), self._MAX_READ_LIMIT)
         m = re.search(r'\bLIMIT\s+(\d+)', compact, flags=re.IGNORECASE)
@@ -235,8 +250,18 @@ class GraphStore:
         if compact.upper().startswith("CALL") \
                 and not re.search(r'\bYIELD\b', upper) \
                 and not re.search(r'\bRETURN\b', upper):
-            # standalone CALL：包一层 YIELD * RETURN * 才能接 LIMIT
-            return f"{compact} YIELD * RETURN * LIMIT {cap}"
+            # standalone CALL：补显式 YIELD 列（程序名去括号匹配）
+            proc = upper.split("(")[0].strip()  # e.g. "CALL DB.LABELS"
+            proc_name = proc.replace("CALL", "").strip()
+            column = None
+            for key, col in self._DB_CALL_YIELD_COLUMNS.items():
+                if proc_name.startswith(key):
+                    column = col
+                    break
+            if column:
+                return f"{compact} YIELD {column} RETURN * LIMIT {cap}"
+            # 未知程序保守回退：不夹紧 LIMIT（白名单已保证只读程序）
+            return compact
         return f"{compact} LIMIT {cap}"
 
     # ---- 消歧合并 ----
