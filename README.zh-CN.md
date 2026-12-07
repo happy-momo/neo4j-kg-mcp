@@ -122,7 +122,7 @@ python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 
 ---
 
-## 工具清单（8 个）
+## 工具清单（11 个）
 
 | 工具 | 作用 |
 |------|------|
@@ -130,10 +130,13 @@ python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 | `list_schema_templates` | 列出内置本体模板（完整 YAML） |
 | `validate_schema` | 校验本体 YAML，返回结构化错误清单供 Agent 迭代 |
 | `start_extraction` | 解析文档、分块，返回第 0 块 + 抽取指令 |
-| `submit_triples` | 校验并写入某一块的三元组，返回下一块 |
+| `submit_triples` | 校验并写入某一块的三元组，返回下一块 + 消歧候选 |
+| `resubmit_triples` | 重提被拒/修正后的三元组：重新校验写入，不移动块进度 |
+| `confirm_entities` | 消歧裁决：确认 suspect 实体"确是不同实体"（不再回流） |
+| `merge_entities` | 消歧裁决：把 source 实体确定性合并进 target 实体 |
 | `get_job_status` | 查询任务进度 |
 | `resume_extraction` | 从一个任务的首个未完成块续跑 |
-| `query_graph` | 只读 Cypher 查询（白名单：MATCH/RETURN/WITH/ORDER BY/LIMIT） |
+| `query_graph` | 只读 Cypher 查询（白名单：MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* 系统调用，LIMIT 强制夹紧） | |
 
 ### 示例 Schema（本体）YAML
 
@@ -148,6 +151,32 @@ relationships:
   - {head: Person, relation: worksAt, tail: Company}
   - {head: Person, relation: develops, tail: Product}
 ```
+
+### 实体消歧闭环
+
+实体消解由三层组成：字符串归一化（空白/大小写）、相似度预判、Agent 裁决。当提交的
+mention 与同类型已有实体**相似但不完全相等**（真子串包含或字符串相似度 ≥ 0.72）时，
+服务器**不再静默新建第二个节点**，而是把新实体建为 `suspect_duplicate` 状态、快照候选，
+并在响应的 `disambiguation_candidates` 字段回流：
+
+```json
+{
+  "disambiguation_candidates": [
+    {
+      "new_mention": "智谱AI公司",
+      "new_type": "Organization",
+      "new_entity_id": "organization:472f…",
+      "candidates": [{"entity_id": "organization:8c1a…", "name": "智谱AI", "score": 0.8}]
+    }
+  ]
+}
+```
+
+Agent（或用户）随后做语义裁决：`merge_entities` 把 suspect 合并进已有实体
+（Neo4j 单事务确定性合并——关系迁移、属性非破坏合并、删除源节点、registry 别名统一），
+或 `confirm_entities` 确认 suspect 确是独立实体。每块回传的 `known_entities` 按
+相关性裁剪（子串命中 → 相似名 → 创建序兜底，上限 40 条）而非全量 registry，
+长文档场景下上下文规模保持稳定。
 
 ---
 

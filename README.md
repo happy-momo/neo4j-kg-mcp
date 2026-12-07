@@ -146,7 +146,7 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 
 ---
 
-## Tools (9)
+## Tools (11)
 
 | Tool | Purpose |
 |------|---------|
@@ -154,8 +154,10 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 | `list_schema_templates` | List built-in ontology templates (full YAML) |
 | `validate_schema` | Validate ontology YAML; return structured errors for agent iteration |
 | `start_extraction` | Parse the document, chunk it, return chunk 0 + instructions |
-| `submit_triples` | Validate & write a chunk's triples; return the next chunk |
+| `submit_triples` | Validate & write a chunk's triples; return the next chunk + disambiguation candidates |
 | `resubmit_triples` | Re-submit rejected/fixed triples; revalidates & writes without moving chunk progress |
+| `confirm_entities` | Adjudicate a suspect entity as genuinely distinct (stops it from resurfacing) |
+| `merge_entities` | Adjudicate a suspect as a duplicate: deterministically merge source into target |
 | `get_job_status` | Query job progress |
 | `resume_extraction` | Resume a job from its first unfinished chunk |
 | `query_graph` | Read-only Cypher query (whitelist: MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* system calls, LIMIT clamped) |
@@ -202,6 +204,36 @@ Canonical IDs and aliases are persisted per extraction job. The server also reco
 the document hash, chunk index, evidence quote and offsets on Neo4j relationship
 properties. A quote that is not present in the submitted chunk is rejected as
 `semantic_rejected`.
+
+### Entity disambiguation loop
+
+Entity resolution combines three layers: string normalization (whitespace/case),
+similarity pre-check, and agent adjudication. When a submitted mention is *similar
+but not identical* to a known entity of the same type (substring containment or
+string similarity ≥ 0.72), the server does **not** silently create a second node —
+it creates the new entity as `suspect_duplicate`, snapshots the candidates, and
+returns them in the response under `disambiguation_candidates`:
+
+```json
+{
+  "disambiguation_candidates": [
+    {
+      "new_mention": "智谱AI公司",
+      "new_type": "Organization",
+      "new_entity_id": "organization:472f…",
+      "candidates": [{"entity_id": "organization:8c1a…", "name": "智谱AI", "score": 0.8}]
+    }
+  ]
+}
+```
+
+The agent (or user) then adjudicates with the semantic call: `merge_entities` to
+fold the suspect into an existing entity (deterministic single-transaction merge in
+Neo4j — relationships migrated, properties merged non-destructively, source node
+deleted, aliases unified in the job registry), or `confirm_entities` to declare the
+suspect genuinely distinct. Per-chunk `known_entities` payloads are relevance-pruned
+(substring hits → similar names → recency fill, capped at 40) instead of returning
+the full registry, keeping the context stable on long documents.
 
 ---
 
