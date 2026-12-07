@@ -305,6 +305,7 @@ def validate_triples(triples: List[Dict], schema: Schema) -> TripleValidationRes
         }
         for optional_key in (
             "head_canonical_id", "tail_canonical_id",
+            "head_mention_embedding", "tail_mention_embedding",
             "evidence_quote", "evidence_start", "evidence_end",
             "confidence", "statement_type",
         ):

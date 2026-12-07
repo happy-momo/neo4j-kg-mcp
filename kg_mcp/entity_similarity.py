@@ -1,10 +1,15 @@
 """
-实体名称相似度（确定性字符串算法，零语义判断）
+实体名称相似度（确定性算法，零语义判断）
 
-服务器的职责边界：只回答"这两个名字在字符串层面像不像"，
+两个通道，均为纯数学计算、不依赖任何模型：
+- 字符串通道：归一化后的编辑相似度（difflib + 真子串包含补偿）
+- embedding 通道：宿主 Agent 产出的 mention 向量与 registry 存量向量的余弦相似度
+
+服务器的职责边界：只回答"这两个名字在字面/向量空间层面像不像"，
 是否同一实体由宿主 Agent 裁决（通过 canonical_id / merge_entities 通道回流）。
 """
 
+import math
 import re
 from difflib import SequenceMatcher
 from typing import Dict, List
@@ -59,6 +64,62 @@ def find_candidates(mention: str, registry: Dict[str, Dict], entity_type: str,
                 "entity_id": entity_id,
                 "name": entry.get("name", ""),
                 "score": round(best, 3),
+            })
+
+    scored.sort(key=lambda c: c["score"], reverse=True)
+    return scored[:top_k]
+
+
+def cosine_similarity(a: List[float], b: List[float]) -> float:
+    """向量余弦相似度 ∈ [0.0, 1.0]（负值截为 0）。
+
+    维度不符/空向量/零向量 → 0.0（宁漏勿误——embedding 是字符串通道的补充，
+    不可比时按"无信号"处理，绝不产生误合并）。
+    """
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return max(0.0, dot / (na * nb))
+
+
+def find_embedding_candidates(mention: str, mention_embedding: List[float],
+                              registry: Dict[str, Dict],
+                              entity_type: str, threshold: float = 0.80,
+                              top_k: int = 3) -> List[Dict]:
+    """
+    embedding 通道候选：mention 向量 vs registry 中带 _embedding 的同类型实体。
+
+    与 find_candidates 同构：name/alias 归一化后与 mention 精确相等的条目排除
+    （精确命中属 resolve_entity 字符串通道职责，不该出现在候选里）；
+    无 _embedding 的条目跳过。
+
+    Returns:
+        [{"entity_id": ..., "name": ..., "score": ...}] 按分数降序，最多 top_k 条
+    """
+    if not mention_embedding:
+        return []
+    normalized = _normalize(mention)
+
+    scored: List[Dict] = []
+    for entity_id, entry in registry.items():
+        if entry.get("type") != entity_type:
+            continue
+        vec = entry.get("_embedding")
+        if not vec:
+            continue
+        names = [entry.get("name", "")] + list(entry.get("aliases", []))
+        if any(_normalize(n) == normalized for n in names if n):
+            continue  # 精确相等 → 不是候选
+        score = cosine_similarity(mention_embedding, vec)
+        if score >= threshold:
+            scored.append({
+                "entity_id": entity_id,
+                "name": entry.get("name", ""),
+                "score": round(score, 3),
             })
 
     scored.sort(key=lambda c: c["score"], reverse=True)
