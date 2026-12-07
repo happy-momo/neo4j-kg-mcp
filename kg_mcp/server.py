@@ -10,6 +10,8 @@ Neo4j-Graph-MCP Server 入口
 - resubmit_triples      重提被拒/修正后的三元组：重新校验写入，不移动块进度
 - get_job_status        任务进度
 - resume_extraction     断点续传
+- confirm_entities      消歧裁决：确认 suspect_duplicate 实体"确是不同实体"
+- merge_entities        消歧裁决：把 source 实体确定性合并进 target 实体
 - query_graph           只读 Cypher 查询（白名单）
 
 启动方式：
@@ -22,6 +24,7 @@ import hashlib
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -456,6 +459,7 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
             item for item in semantic_rejected
         ],
         "write_errors": write_errors,
+        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
     }
     nxt = job.pending_chunks()
     response["chunks_remaining"] = len(nxt)
@@ -538,6 +542,7 @@ def resubmit_triples(job_id: str, triples: list) -> str:
             {"triple": r.triple, "reason": r.reason} for r in validation.rejected
         ],
         "write_errors": write_errors,
+        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
         "note": (
             "本次重写不计入块进度；已接受的写入库（MERGE 幂等），"
             "仍有拒绝的按 reason 修正后可再次 resubmit_triples"
@@ -588,6 +593,100 @@ def resume_extraction(job_id: str) -> str:
         "chunks_remaining": len(pending),
         **payload,
         "next_step": f"抽取后调用 submit_triples(job_id, {pending[0]}, triples)",
+    }, ensure_ascii=False)
+
+
+# ==================== 4.5 消歧裁决 ====================
+
+@mcp.tool()
+def confirm_entities(job_id: str, entity_ids: list) -> str:
+    """裁决 suspect_duplicate 实体"确是不同实体"：状态置为 confirmed，不再回流。
+
+    Args:
+        job_id: 任务 ID
+        entity_ids: 要确认为独立实体的 entity_id 列表（来自 submit_triples
+                    响应中 disambiguation_candidates 的 new_entity_id）
+    """
+    import json
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+    if not isinstance(entity_ids, list) or not entity_ids:
+        return "entity_ids 必须是非空数组"
+
+    confirmed = 0
+    for eid in entity_ids:
+        if extraction_store.confirm_distinct(job, str(eid)):
+            confirmed += 1
+    remaining = extraction_store.collect_disambiguation_candidates(job)
+    return json.dumps({
+        "confirmed": confirmed,
+        "pending_disambiguation": len(remaining),
+        "disambiguation_candidates": remaining,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def merge_entities(job_id: str, source_entity_id: str, target_entity_id: str) -> str:
+    """把 source 实体合并进 target 实体（消歧裁决"是同一实体"后调用）。
+
+    服务器做确定性合并：Neo4j 中 source 的全部关系与属性迁到 target 后删除
+    source 节点；registry 中 source 的 name/aliases 并入 target，删除 source。
+    source 与 target 必须同 type；图合并失败则 registry 不变更。
+
+    Args:
+        job_id: 任务 ID
+        source_entity_id: 被合并（随后删除）的实体
+        target_entity_id: 保留的实体
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+
+    source = job.entity_registry.get(source_entity_id)
+    target = job.entity_registry.get(target_entity_id)
+    if not source or not target:
+        return json.dumps({"error": "实体不存在", "merged": False}, ensure_ascii=False)
+    if source_entity_id == target_entity_id:
+        return json.dumps({"error": "source 与 target 相同", "merged": False}, ensure_ascii=False)
+    if source.get("type") != target.get("type"):
+        return json.dumps({
+            "error": f"类型不同: {source.get('type')} vs {target.get('type')}",
+            "merged": False,
+        }, ensure_ascii=False)
+
+    # 1) 图层合并（失败则中止，registry 保持不变）
+    ok, msg = graph_store.merge_entity_nodes(source_entity_id, target_entity_id)
+    if not ok:
+        return json.dumps({"error": f"图合并失败: {msg}", "merged": False}, ensure_ascii=False)
+
+    # 2) registry 合并：name/aliases 收编，删除 source
+    target.setdefault("aliases", [])
+    if source.get("name") and source["name"] not in target["aliases"] \
+            and source["name"] != target["name"]:
+        target["aliases"].append(source["name"])
+    for alias in source.get("aliases", []):
+        if alias not in target["aliases"] and alias != target["name"]:
+            target["aliases"].append(alias)
+    target["status"] = "confirmed"
+    del job.entity_registry[source_entity_id]
+    job.updated_at = time.time()
+    extraction_store._save(job)
+
+    remaining = extraction_store.collect_disambiguation_candidates(job)
+    return json.dumps({
+        "merged": True,
+        "target_entity_id": target_entity_id,
+        "target_aliases": target["aliases"],
+        "pending_disambiguation": len(remaining),
+        "disambiguation_candidates": remaining,
     }, ensure_ascii=False)
 
 
