@@ -262,6 +262,11 @@ class GraphStore:
                 return f"{compact} YIELD {column} RETURN * LIMIT {cap}"
             # 未知程序保守回退：不夹紧 LIMIT（白名单已保证只读程序）
             return compact
+        if compact.upper().startswith("SHOW") \
+                and not re.search(r'\bYIELD\b', upper) \
+                and not re.search(r'\bRETURN\b', upper):
+            # SHOW 命令不能直接接 LIMIT，但支持 YIELD *：包一层再夹紧
+            return f"{compact} YIELD * RETURN * LIMIT {cap}"
         return f"{compact} LIMIT {cap}"
 
     # ---- 消歧合并 ----
