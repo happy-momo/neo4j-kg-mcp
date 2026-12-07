@@ -44,6 +44,7 @@
 | 🧱 **约束强制执行** | 写入前按本体校验实体类型、关系类型与端点约束 |
 | 🛡️ **安全设计** | 参数化 Cypher（防注入）、标识符清洗、只读查询白名单 |
 | ⏸️ **断点续传** | 按任务落盘进度；崩溃或重启后恢复 |
+| 🔗 **跨块重叠** | 可配置 overlap 窗口（默认 200 字符），跨块指代与边界事实不再丢失 |
 | ♻️ **幂等写入** | `MERGE` 语义 —— 续跑或重复提交分块不会产生重复节点/边 |
 
 ---
@@ -162,6 +163,18 @@ HTTP 集成均支持自定义请求头）。
 - `kg://jobs` / `kg://jobs/{job_id}` —— 任务摘要（JSON），宿主平台可原生展示任务列表
 - `kg://schema-templates` / `kg://schema-templates/{name}` —— Schema 模板（摘要 JSON / 完整 YAML）
 - Prompt `kg_extraction_prompt(schema_yaml, focus)` —— 可定制的抽取指令模板
+
+### 抽取效果基准
+
+`tests/golden/` 内置固定文档 + 标准答案与 P/R/F1 评估器（`tests/eval_harness.py`，零 LLM 依赖）。
+CI 保证服务器管线对标准三元组零丢失（F1 = 1.0——分块不切断、校验不误拒、去重不误伤）。
+让你的 Agent 跑同一文档后对比：
+
+```bash
+python tests/eval_harness.py --golden tests/golden/golden_triples.json --pred pred.json
+```
+
+欢迎在 Discussions 分享跑分（注明模型与 Schema）——抽取质量从此可以跨平台、跨模型横向比较。
 
 ### 示例 Schema（本体）YAML
 

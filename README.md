@@ -48,6 +48,7 @@ It is the missing **graph construction** block for the MCP ecosystem:
 | 📌 **Evidence-aware extraction** | Optional evidence quotes are checked against the submitted chunk and stored with source metadata |
 | 🛡️ **Secure by design** | Parameterized Cypher (injection-safe), sanitized identifiers, read-only query whitelist with LIMIT clamping, optional Bearer auth + ingest path sandbox for HTTP |
 | ⏸️ **Resumable** | Progress persists to disk per job; resume after a crash or server restart |
+| 🔗 **Chunk overlap** | Optional overlap window (default 200 chars) keeps cross-chunk coreferences and boundary facts intact |
 | ♻️ **Idempotent writes** | `MERGE` semantics — resuming or re-submitting a chunk never creates duplicate nodes |
 
 ---
@@ -170,6 +171,20 @@ Beyond tools, the server exposes native MCP resources and a prompt template:
 - `kg://jobs` / `kg://jobs/{job_id}` — job summaries (JSON); host platforms can render job lists natively
 - `kg://schema-templates` / `kg://schema-templates/{name}` — schema templates (summary JSON / full YAML)
 - Prompt `kg_extraction_prompt(schema_yaml, focus)` — a customizable extraction instruction template
+
+### Evaluation benchmark
+
+`tests/golden/` ships a fixed document + golden triples with a P/R/F1 evaluator
+(`tests/eval_harness.py`, zero LLM dependency). CI guarantees the server pipeline
+preserves every golden triple (F1 = 1.0 — no chunking cuts, no false rejections,
+no dedup losses). Run your own agent against the same document and compare:
+
+```bash
+python tests/eval_harness.py --golden tests/golden/golden_triples.json --pred pred.json
+```
+
+Share your scores (model + schema noted) in Discussions — this makes extraction
+quality comparable across platforms and models.
 
 ### Sample schema (ontology) YAML
 
