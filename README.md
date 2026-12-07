@@ -37,7 +37,7 @@ It is the missing **graph construction** block for the MCP ecosystem:
 
 | Feature | Description |
 |---------|-------------|
-| 🔌 **MCP native** | 9 clean tools; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
+| 🔌 **MCP native** | 12 tools, 4 resources, 1 prompt; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
 | 🤖 **Agent = engine** | No embedded LLM, no API keys — extraction quality follows your platform's model |
 | 📚 **Multi-format documents** | PDF, DOCX/DOC, XLSX/XLS, TXT — single file, folder batch, or inline text |
 | 📝 **Ontology (Schema) management** | Preset templates + YAML; `validate_schema` returns structured errors the agent can fix iteratively |
@@ -146,12 +146,13 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 
 ---
 
-## Tools (11)
+## Tools (12)
 
 | Tool | Purpose |
 |------|---------|
 | `configure_neo4j` | Set & test the Neo4j connection |
-| `list_schema_templates` | List built-in ontology templates (full YAML) |
+| `list_schema_templates` | List built-in ontology templates (summaries; full YAML via `get_schema_template`) |
+| `get_schema_template` | Fetch a built-in template's full YAML by name |
 | `validate_schema` | Validate ontology YAML; return structured errors for agent iteration |
 | `start_extraction` | Parse the document, chunk it, return chunk 0 + instructions |
 | `submit_triples` | Validate & write a chunk's triples; return the next chunk + disambiguation candidates |
@@ -161,6 +162,14 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 | `get_job_status` | Query job progress |
 | `resume_extraction` | Resume a job from its first unfinished chunk |
 | `query_graph` | Read-only Cypher query (whitelist: MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* system calls, LIMIT clamped) |
+
+### MCP Resources & Prompts
+
+Beyond tools, the server exposes native MCP resources and a prompt template:
+
+- `kg://jobs` / `kg://jobs/{job_id}` — job summaries (JSON); host platforms can render job lists natively
+- `kg://schema-templates` / `kg://schema-templates/{name}` — schema templates (summary JSON / full YAML)
+- Prompt `kg_extraction_prompt(schema_yaml, focus)` — a customizable extraction instruction template
 
 ### Sample schema (ontology) YAML
 

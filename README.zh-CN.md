@@ -37,7 +37,7 @@
 
 | 特性 | 说明 |
 |------|------|
-| 🔌 **MCP 原生** | 8 个清晰的工具；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
+| 🔌 **MCP 原生** | 12 个工具、4 个资源、1 个 prompt；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
 | 🤖 **Agent = 引擎** | 无内置 LLM、无 API Key —— 抽取质量跟随你平台的模型水平 |
 | 📚 **多格式文档** | PDF、DOCX/DOC、XLSX/XLS、TXT —— 单文件、文件夹批量、内联文本三种方式 |
 | 📝 **本体（Schema）管理** | 预设模板 + YAML；`validate_schema` 返回结构化错误清单，Agent 可迭代修正 |
@@ -104,11 +104,25 @@ pip install -r requirements.txt
 
 ### 3. WorkBuddy / Dify / n8n（Streamable HTTP）
 
+> **安全提示**：HTTP 模式会向网络暴露 MCP 接口。生产环境务必设置 `MCP_AUTH_TOKEN`
+> 启用 Bearer 鉴权（未设置时 HTTP 不鉴权，仅适合隔离的本机/可信内网），并推荐设置
+> `MCP_INGEST_ROOT` 限制文档读取范围。
+
 ```bash
+# 本地（仅本机可访问）
+python -m kg_mcp.server --http
+
+# 对外暴露（务必先设好 MCP_AUTH_TOKEN）
+export MCP_AUTH_TOKEN=your-secret-token
 python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 ```
 
-平台对接地址：`http://<host>:8765/mcp`
+平台对接地址：`http://<host>:8765/mcp`，并在连接上设置
+**Authorization** 头为 `Bearer <MCP_AUTH_TOKEN>`（Dify / n8n / WorkBuddy 的
+HTTP 集成均支持自定义请求头）。
+
+设置 `MCP_AUTH_TOKEN` 后 `configure_neo4j` 被禁用（防止连接被任意客户端接管），
+请改用环境变量 `NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD` 提供连接。
 
 ### 环境变量
 
@@ -117,17 +131,20 @@ python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 | `NEO4J_URI` | `bolt://localhost:7687` | Neo4j Bolt 地址 |
 | `NEO4J_USER` | `neo4j` | 用户名 |
 | `NEO4J_PASSWORD` | — | 密码（若用 `configure_neo4j` 可省略） |
+| `MCP_AUTH_TOKEN` | — | **仅 HTTP 模式**。设置后 HTTP 请求必须携带 `Authorization: Bearer <token>`，否则 401；同时禁用 configure_neo4j |
+| `MCP_INGEST_ROOT` | — | 设置后 path/folder 文档读取被限制在该根目录之下（路径沙箱） |
 
 任务进度存放于 `.data/jobs/<job_id>/`，删除该目录即重置。
 
 ---
 
-## 工具清单（11 个）
+## 工具清单（12 个）
 
 | 工具 | 作用 |
 |------|------|
 | `configure_neo4j` | 设置并测试 Neo4j 连接 |
-| `list_schema_templates` | 列出内置本体模板（完整 YAML） |
+| `list_schema_templates` | 列出内置本体模板摘要（完整 YAML 用 get_schema_template） |
+| `get_schema_template` | 按名获取内置模板的完整 YAML |
 | `validate_schema` | 校验本体 YAML，返回结构化错误清单供 Agent 迭代 |
 | `start_extraction` | 解析文档、分块，返回第 0 块 + 抽取指令 |
 | `submit_triples` | 校验并写入某一块的三元组，返回下一块 + 消歧候选 |
@@ -136,7 +153,15 @@ python -m kg_mcp.server --http --host 0.0.0.0 --port 8765
 | `merge_entities` | 消歧裁决：把 source 实体确定性合并进 target 实体 |
 | `get_job_status` | 查询任务进度 |
 | `resume_extraction` | 从一个任务的首个未完成块续跑 |
-| `query_graph` | 只读 Cypher 查询（白名单：MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* 系统调用，LIMIT 强制夹紧） | |
+| `query_graph` | 只读 Cypher 查询（白名单：MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* 系统调用，LIMIT 强制夹紧） |
+
+### MCP Resources 与 Prompts
+
+除工具外，服务器还暴露 MCP 原生资源与提示模板：
+
+- `kg://jobs` / `kg://jobs/{job_id}` —— 任务摘要（JSON），宿主平台可原生展示任务列表
+- `kg://schema-templates` / `kg://schema-templates/{name}` —— Schema 模板（摘要 JSON / 完整 YAML）
+- Prompt `kg_extraction_prompt(schema_yaml, focus)` —— 可定制的抽取指令模板
 
 ### 示例 Schema（本体）YAML
 
