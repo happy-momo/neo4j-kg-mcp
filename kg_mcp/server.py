@@ -214,7 +214,7 @@ def _prune_known_entities(chunk_text: str, registry: dict,
     out = []
     for entity_id in relevant:
         entry = registry[entity_id]
-        out.append({
+        item = {
             "entity_id": entity_id,
             "name": entry.get("name", ""),
             "type": entry.get("type", ""),
@@ -222,7 +222,11 @@ def _prune_known_entities(chunk_text: str, registry: dict,
             "relevance": ("substring" if entity_id in substring_set
                           else "similar" if entity_id in similar_set
                           else "recent"),
-        })
+        }
+        # embedding 通道：带出存量向量供 Agent 在同一向量空间比对后续 mention
+        if entry.get("_embedding"):
+            item["embedding"] = entry["_embedding"]
+        out.append(item)
     return out
 
 
@@ -448,12 +452,14 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
                 triple["head_type"],
                 triple["head"],
                 triple.get("head_canonical_id"),
+                mention_embedding=triple.pop("head_mention_embedding", None),
             )
             tail = extraction_store.resolve_entity(
                 job,
                 triple["tail_type"],
                 triple["tail"],
                 triple.get("tail_canonical_id"),
+                mention_embedding=triple.pop("tail_mention_embedding", None),
             )
             triple["head_canonical_id"] = head["entity_id"]
             triple["tail_canonical_id"] = tail["entity_id"]
@@ -604,10 +610,12 @@ def resubmit_triples(job_id: str, triples: list) -> str:
         resolved_triples = []
         for triple in validation.accepted:
             head = extraction_store.resolve_entity(
-                job, triple["head_type"], triple["head"], triple.get("head_canonical_id")
+                job, triple["head_type"], triple["head"], triple.get("head_canonical_id"),
+                mention_embedding=triple.pop("head_mention_embedding", None),
             )
             tail = extraction_store.resolve_entity(
-                job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id")
+                job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id"),
+                mention_embedding=triple.pop("tail_mention_embedding", None),
             )
             triple["head_canonical_id"] = head["entity_id"]
             triple["tail_canonical_id"] = tail["entity_id"]

@@ -109,3 +109,45 @@ class TestGoldenPipelineRegression:
                                 "tail_type": "Organization"}], GOLDEN)
         assert r["recall"] == 1.0 and r["precision"] < 1.0 and r["f1"] < 1.0
         assert r["unexpected"] and r["unexpected"][0]["head"] == "幻觉"
+
+
+class TestEmbeddingChannelPipeline:
+    """embedding 通道端到端：跨语言 mention（腾讯/Tencent）经管线直接归一。
+
+    跨语言重复是字符串通道的盲区（cos > 0.99 的两个词字符串相似度只有 ~0.3），
+    embedding 命中（≥0.92）应在管线内直接复用实体，不产生 suspect 回流。
+    """
+
+    V_CN = [1.0, 0.0, 0.0]
+    V_EN = [0.94, 0.34, 0.0]  # cos(V_CN, V_EN) ≈ 0.9407 ≥ 0.92
+
+    def test_cross_language_mention_unifies(self, tmp_path, monkeypatch):
+        store = _setup(tmp_path, monkeypatch)
+        schema = parse_and_validate_schema(SCHEMA_YAML)
+        chunks = ["腾讯发布了新品。", "Tencent 同步上线海外版。"]
+        job = store.create_job("emb-doc", schema, chunks, 2000, "doc:emb", "e" * 64)
+
+        r0 = json.loads(server.submit_triples(job.job_id, 0, [
+            {"head": "用户甲", "head_type": "Person", "relation": "worksAt",
+             "tail": "腾讯", "tail_type": "Organization",
+             "tail_mention_embedding": self.V_CN,
+             "evidence_quote": "腾讯发布了新品", "confidence": 1.0,
+             "statement_type": "explicit"}]))
+        assert r0["accepted"] == 1 and r0["rejected"] == []
+
+        r1 = json.loads(server.submit_triples(job.job_id, 1, [
+            {"head": "用户乙", "head_type": "Person", "relation": "worksAt",
+             "tail": "Tencent", "tail_type": "Organization",
+             "tail_mention_embedding": self.V_EN,
+             "evidence_quote": "Tencent 同步上线海外版", "confidence": 1.0,
+             "statement_type": "explicit"}]))
+        assert r1["accepted"] == 1 and r1["rejected"] == []
+        # 关键断言：embedding 复用直接归一，无 suspect 需要裁决
+        assert r1["disambiguation_candidates"] == [], \
+            f"embedding 命中不应回流 suspect: {r1['disambiguation_candidates']}"
+
+        # registry：Tencent 收编为"腾讯"的别名，无独立实体
+        reg = store.load_job(job.job_id).entity_registry
+        orgs = [e for e in reg.values() if e["type"] == "Organization"]
+        assert len(orgs) == 1, f"应只有一个组织实体，实际 {len(orgs)}: {[o['name'] for o in orgs]}"
+        assert orgs[0]["name"] == "腾讯" and "Tencent" in orgs[0]["aliases"]

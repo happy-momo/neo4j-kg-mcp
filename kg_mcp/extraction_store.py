@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 
 from filelock import FileLock
 
-from kg_mcp.entity_similarity import find_candidates
+from kg_mcp.entity_similarity import cosine_similarity, find_candidates, find_embedding_candidates
 from kg_mcp.schema_manager import Schema
 from kg_mcp.settings import get_data_dir
 
@@ -256,14 +256,22 @@ class ExtractionStore:
     # 相似度候选阈值与 top_k（类级常量，便于调参）
     SUSPECT_THRESHOLD = 0.72
     SUSPECT_TOP_K = 3
+    # embedding 通道阈值：向量由宿主 Agent 自产，语义可信度高于字符串启发式，
+    # 故复用阈值（0.92）远高于 suspect 阈值（0.80）
+    EMBED_REUSE_THRESHOLD = 0.92
+    EMBED_CANDIDATE_THRESHOLD = 0.80
 
     def resolve_entity(self, job: JobState, entity_type: str,
-                       mention: str, explicit_id: Optional[str] = None) -> Dict:
+                       mention: str, explicit_id: Optional[str] = None,
+                       mention_embedding: Optional[List[float]] = None) -> Dict:
         """按作业内别名或规范 ID 消歧实体。
 
-        未精确命中时先做相似度预判：相似度 >= SUSPECT_THRESHOLD 的已有实体
-        作为候选快照存入新实体（status=suspect_duplicate），由 Agent 通过
-        confirm_entities / merge_entities 裁决；无候选才新建 plain candidate。
+        优先级：explicit_id > 字符串精确命中 > embedding 复用（cos ≥ 0.92，
+        语义级判断由宿主模型的向量自证）> 相似度预判（字符串 + embedding 候选
+        合并回流，status=suspect_duplicate，由 Agent 裁决）> 新建 candidate。
+
+        mention_embedding 为可选字段（宿主 Agent 产出的向量）；不传时行为与
+        纯字符串通道完全一致。
         """
         mention = str(mention).strip()
         normalized = re.sub(r"\s+", "", mention).lower()
@@ -288,11 +296,31 @@ class ExtractionStore:
                     entry.setdefault("aliases", []).append(mention)
                 return entry
 
-        # 相似度预判：有候选 → 建 suspect_duplicate（不直接定论，候选回流给 Agent）
+        # embedding 复用：宿主模型的语义级相似（cos ≥ 0.92）直接归一，不建 suspect
+        if mention_embedding:
+            reuse_entry = self._find_embedding_reuse(
+                job, entity_type, normalized, mention_embedding)
+            if reuse_entry is not None:
+                reuse_entry.setdefault("aliases", [])
+                if mention not in reuse_entry["aliases"]:
+                    reuse_entry["aliases"].append(mention)
+                if not reuse_entry.get("_embedding"):
+                    reuse_entry["_embedding"] = list(mention_embedding)
+                return reuse_entry
+
+        # 相似度预判：字符串候选 + embedding 候选合并，有候选 → 建 suspect_duplicate
+        #（不直接定论，候选回流给 Agent）
         candidates = find_candidates(
             mention, job.entity_registry, entity_type,
             threshold=self.SUSPECT_THRESHOLD, top_k=self.SUSPECT_TOP_K,
         )
+        if mention_embedding:
+            emb_cands = find_embedding_candidates(
+                mention, mention_embedding, job.entity_registry, entity_type,
+                threshold=self.EMBED_CANDIDATE_THRESHOLD, top_k=self.SUSPECT_TOP_K,
+            )
+            candidates = self._merge_candidates(candidates, emb_cands)
+
         seed = f"{entity_type}:{normalized}".encode("utf-8")
         entity_id = f"{entity_type.lower()}:{hashlib.sha1(seed).hexdigest()[:12]}"
         if candidates:
@@ -312,8 +340,41 @@ class ExtractionStore:
                 "aliases": [mention],
                 "status": "candidate",
             }
+        if mention_embedding:
+            entry["_embedding"] = list(mention_embedding)
         job.entity_registry[entity_id] = entry
         return entry
+
+    def _find_embedding_reuse(self, job: JobState, entity_type: str,
+                              normalized: str,
+                              mention_embedding: List[float]) -> Optional[Dict]:
+        """cos ≥ EMBED_REUSE_THRESHOLD 且字符串非精确相等的已有实体（取最高分）"""
+        best_id: Optional[str] = None
+        best_score = self.EMBED_REUSE_THRESHOLD
+        for entity_id, entry in job.entity_registry.items():
+            if entry.get("type") != entity_type:
+                continue
+            names = [entry.get("name", "")] + list(entry.get("aliases", []))
+            if normalized in {re.sub(r"\s+", "", str(n)).lower() for n in names if n}:
+                continue  # 字符串精确相等本应已在前面的分支命中，防御跳过
+            vec = entry.get("_embedding")
+            if not vec:
+                continue
+            score = cosine_similarity(mention_embedding, vec)
+            if score >= best_score:
+                best_id, best_score = entity_id, score
+        return job.entity_registry.get(best_id) if best_id else None
+
+    @staticmethod
+    def _merge_candidates(string_cands: List[Dict],
+                          emb_cands: List[Dict]) -> List[Dict]:
+        """按 entity_id 合并字符串/embedding 两个候选列表，各取最高分，降序截断 top_k"""
+        merged: Dict[str, Dict] = {}
+        for c in list(string_cands) + list(emb_cands):
+            eid = c["entity_id"]
+            if eid not in merged or c["score"] > merged[eid]["score"]:
+                merged[eid] = c
+        return sorted(merged.values(), key=lambda c: c["score"], reverse=True)[:3]
 
     def confirm_distinct(self, job: JobState, entity_id: str) -> bool:
         """Agent 裁决"确是不同实体"：suspect_duplicate → confirmed；不存在返回 False"""
