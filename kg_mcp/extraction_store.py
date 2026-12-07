@@ -19,6 +19,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from filelock import FileLock
+
 from kg_mcp.entity_similarity import find_candidates
 from kg_mcp.schema_manager import Schema
 from kg_mcp.settings import get_data_dir
@@ -94,9 +96,23 @@ class ExtractionStore:
     def __init__(self, data_dir: Optional[Path] = None):
         self.data_dir = data_dir or get_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._locks: Dict[str, FileLock] = {}
 
     def _job_path(self, job_id: str) -> Path:
         return self.data_dir / job_id / "job.json"
+
+    def _lock_path(self, job_id: str) -> Path:
+        return self.data_dir / f"{job_id}.lock"
+
+    def job_lock(self, job_id: str) -> FileLock:
+        """任务级文件锁：同一 job 的读-改-写序列互斥（跨进程/线程，30s 超时）。
+
+        同一 job 复用同一 FileLock 实例——filelock 的重入计数挂在实例上，
+        每次新建实例会导致同线程重入死锁。
+        """
+        if job_id not in self._locks:
+            self._locks[job_id] = FileLock(str(self._lock_path(job_id)), timeout=30)
+        return self._locks[job_id]
 
     def create_job(self, document_name: str, schema: Schema,
                    chunk_texts: List[str], chunk_size: int,
