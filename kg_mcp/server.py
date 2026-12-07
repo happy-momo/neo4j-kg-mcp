@@ -810,6 +810,54 @@ def query_graph(cypher: str, limit: int = 100) -> str:
     return json.dumps({"count": len(records), "records": records}, ensure_ascii=False, default=str)
 
 
+# ==================== 6. MCP Resources ====================
+
+@mcp.resource("kg://jobs", mime_type="application/json")
+def jobs_resource() -> str:
+    """全部抽取任务的摘要列表（JSON）"""
+    import json
+    return json.dumps(extraction_store.list_jobs(), ensure_ascii=False)
+
+
+@mcp.resource("kg://jobs/{job_id}", mime_type="application/json")
+def job_resource(job_id: str) -> str:
+    """单个抽取任务的进度摘要（JSON）"""
+    import json
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return json.dumps({"error": f"任务不存在: {job_id}"}, ensure_ascii=False)
+    return json.dumps(job.summary(), ensure_ascii=False)
+
+
+@mcp.resource("kg://schema-templates", mime_type="application/json")
+def schema_templates_resource() -> str:
+    """内置 Schema 模板摘要列表（JSON），全文见 kg://schema-templates/{name}"""
+    import json
+
+    import yaml as _yaml
+
+    out = []
+    for name, tpl in SCHEMA_TEMPLATES.items():
+        data = _yaml.safe_load(tpl["yaml"]) or {}
+        out.append({
+            "name": name,
+            "description": tpl["description"],
+            "entity_types": len(data.get("entities", [])),
+            "relationships": len(data.get("relationships", [])),
+            "uri": f"kg://schema-templates/{name}",
+        })
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.resource("kg://schema-templates/{name}", mime_type="text/yaml")
+def schema_template_resource(name: str) -> str:
+    """指定内置 Schema 模板的完整 YAML"""
+    yaml_text = get_template_yaml(name)
+    if yaml_text is None:
+        return f"未知模板: {name!r}。可用: {list(SCHEMA_TEMPLATES.keys())}"
+    return yaml_text
+
+
 # ==================== 启动 ====================
 
 def main():
