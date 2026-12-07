@@ -858,6 +858,20 @@ def schema_template_resource(name: str) -> str:
     return yaml_text
 
 
+# ==================== 7. MCP Prompts ====================
+
+@mcp.prompt(title="KG 抽取指令")
+def kg_extraction_prompt(schema_yaml: str, focus: str = "") -> str:
+    """生成知识三元组抽取指令（内嵌 Schema 约束），可用 focus 附加聚焦要求。"""
+    schema, err = _resolve_schema(schema_yaml)
+    if err:
+        return f"Schema 无效，请先修正：\n{err}"
+    instructions = _build_extraction_instructions(schema)
+    if focus:
+        instructions += f"\n\n聚焦要求：{focus}"
+    return instructions
+
+
 # ==================== 启动 ====================
 
 def main():
