@@ -1,0 +1,26 @@
+# Changelog
+
+本项目的所有重要变更记录于此。
+格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-07
+
+### Added
+- 12 个 MCP 工具：Neo4j 配置、Schema 模板/校验、抽取主循环（start/submit/resubmit）、
+  任务状态与断点续传、消歧裁决（confirm_entities / merge_entities）、只读图查询、模板获取
+- MCP Resources：`kg://jobs`、`kg://jobs/{job_id}`、`kg://schema-templates`、`kg://schema-templates/{name}`
+- MCP Prompt：`kg_extraction_prompt`（支持 focus 聚焦定制）
+- 实体消歧闭环：字符串相似度预判（≥0.72 建 suspect_duplicate）、候选随响应回流、
+  Agent 裁决 + Neo4j 单事务确定性合并
+- known_entities Top-K 相关性裁剪（子串命中 > 相似 > 创建序，上限 40）
+- 证据感知抽取：evidence_quote 块内定位校验、evidence 溯源记录（拒绝无出处主张）
+- 多格式文档解析（PDF/DOCX/DOC/XLSX/XLS/TXT），智能分块（含最小块合并上限不变量）
+- 任务级文件锁（HTTP 多客户端并发写保护）
+- HTTP Bearer 鉴权（MCP_AUTH_TOKEN，同时禁用 configure_neo4j）与文档读取路径沙箱（MCP_INGEST_ROOT）
+- 参数化 Cypher 生成、只读查询白名单（Neo4j 5 兼容 CALL/SHOW 语法）
+- GitHub Actions CI（ruff + pytest 矩阵 + 真实 Neo4j e2e）与发布流水线（GHCR/PyPI/Release）
+
+[Unreleased]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/happy-momo/neo4j-kg-mcp/releases/tag/v0.1.0
