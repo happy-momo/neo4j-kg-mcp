@@ -1,9 +1,10 @@
 """
 Neo4j-Graph-MCP Server 入口
 
-8 个 tools，全部为 Agent 显式调用的显式接口：
+12 个 tools，全部为 Agent 显式调用的显式接口：
 - configure_neo4j       连接配置（env 已配置时可选）
-- list_schema_templates 内置 Schema 模板
+- list_schema_templates 内置 Schema 模板摘要（全文用 get_schema_template）
+- get_schema_template   按名获取内置模板完整 YAML
 - validate_schema       Schema 校验（错误清单回流供 Agent 迭代）
 - start_extraction      开始抽取：解析分块，返回第一块 + 抽取指令
 - submit_triples        提交三元组：校验（拒绝原因回流）→ 写入 → 返回下一块
@@ -279,11 +280,40 @@ def configure_neo4j(uri: str, user: str, password: str) -> str:
 
 @mcp.tool()
 def list_schema_templates() -> str:
-    """列出内置 Schema 模板（含完整 YAML 和适用场景说明）。"""
-    lines = []
+    """列出内置 Schema 模板摘要（名称/适用场景/实体与关系数量）。
+
+    完整 YAML 用 get_schema_template(name) 按需获取。
+    """
+    import json
+
+    import yaml as _yaml
+
+    out = []
     for name, tpl in SCHEMA_TEMPLATES.items():
-        lines.append(f"### {name}\n{tpl['description']}\n```yaml\n{tpl['yaml']}```")
-    return "\n\n".join(lines)
+        data = _yaml.safe_load(tpl["yaml"]) or {}
+        out.append({
+            "name": name,
+            "description": tpl["description"],
+            "entity_types": len(data.get("entities", [])),
+            "relationships": len(data.get("relationships", [])),
+        })
+    return json.dumps({
+        "templates": out,
+        "hint": "调用 get_schema_template(name) 获取完整 YAML",
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_schema_template(name: str) -> str:
+    """获取指定内置 Schema 模板的完整 YAML（先经 validate_schema 校验后用于 start_extraction）。
+
+    Args:
+        name: list_schema_templates 返回的模板名
+    """
+    yaml_text = get_template_yaml(name)
+    if yaml_text is None:
+        return f"未知模板: {name!r}。可用模板: {list(SCHEMA_TEMPLATES.keys())}"
+    return yaml_text
 
 
 @mcp.tool()
