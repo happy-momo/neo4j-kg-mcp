@@ -36,7 +36,7 @@
   - `find_embedding_candidates(mention_embedding: List[float], registry: Dict, entity_type: str, threshold: float = 0.80, top_k: int = 3) -> List[Dict]`（条目无 `_embedding` 的跳过；返回 [{"entity_id","name","score"}]）
   - `resolve_entity(job, entity_type, mention, explicit_id=None, mention_embedding=None) -> Dict`
 
-- [ ] **Step 1: 写失败测试 tests/test_embedding_disambiguation.py**
+- [x] **Step 1: 写失败测试 tests/test_embedding_disambiguation.py**
 
 ```python
 """Embedding 消歧通道：跨语言/音译重复的确定性余弦匹配"""
@@ -217,12 +217,12 @@ class TestServerPassthrough:
 
 （注：`TestResolveEntityEmbedding` 类是占位骨架，实现时删除，保留 `TestResolveEntityWithEmbedding` 等真实用例。）
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/test_embedding_disambiguation.py -v`
 Expected: FAIL — `cannot import name 'cosine_similarity'`、`resolve_entity() got an unexpected keyword argument 'mention_embedding'`
 
-- [ ] **Step 3: entity_similarity.py 实现余弦通道**
+- [x] **Step 3: entity_similarity.py 实现余弦通道**
 
 ```python
 import math
@@ -272,7 +272,7 @@ def find_embedding_candidates(mention_embedding: List[float], registry: Dict[str
 
 （实现时修正：精确排除逻辑保持与 find_candidates 同构——若任一 name/alias 归一化后等于 mention 归一化，跳过该条目；`find_candidates` 的对应行为保留。）
 
-- [ ] **Step 4: extraction_store.resolve_entity 加 embedding 融合**
+- [x] **Step 4: extraction_store.resolve_entity 加 embedding 融合**
 
 类常量追加（SUSPECT_THRESHOLD 旁）：
 ```python
@@ -336,7 +336,7 @@ def find_embedding_candidates(mention_embedding: List[float], registry: Dict[str
         return sorted(merged.values(), key=lambda c: c["score"], reverse=True)[:3]
 ```
 
-- [ ] **Step 5: server 透传 + known_entities 带向量**
+- [x] **Step 5: server 透传 + known_entities 带向量**
 
 `submit_triples`/`resubmit_triples` 的 resolve_entity 调用改为：
 
@@ -357,14 +357,14 @@ def find_embedding_candidates(mention_embedding: List[float], registry: Dict[str
 
 `_prune_known_entities` 的输出条目追加 `"embedding": entry.get("_embedding")`（None 时字段省略或为 null 均可，测试断言带向量的实体有值）。
 
-- [ ] **Step 6: 运行测试通过 + 全量回归**
+- [x] **Step 6: 运行测试通过 + 全量回归**
 
 Run: `python -m pytest tests/test_embedding_disambiguation.py tests/test_resolve_entity_disambiguation.py tests/test_server_disambiguation_tools.py tests/test_known_entities_pruning.py -v`
 Expected: 新测试全 PASS；既有消歧测试无回归（不传 embedding 路径行为不变）
 
 Run: `python -m pytest tests/ -q` → 全部 PASS/SKIPPED；`ruff check kg_mcp tests` 干净
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 git add kg_mcp/entity_similarity.py kg_mcp/extraction_store.py kg_mcp/server.py tests/test_embedding_disambiguation.py && git commit -m "feat: embedding similarity channel for cross-language entity disambiguation"
@@ -380,11 +380,11 @@ git add kg_mcp/entity_similarity.py kg_mcp/extraction_store.py kg_mcp/server.py 
 - Modify: `CHANGELOG.md`（Unreleased）
 - Test: 全量回归含真实 Neo4j e2e
 
-- [ ] **Step 1: 管线回归加 embedding 用例**
+- [x] **Step 1: 管线回归加 embedding 用例**
 
 在 `TestGoldenPipelineRegression` 加测试：块 0 提交 `"腾讯"`（带 V1 向量），块 1 提交 `"Tencent"`（带语义近向量 V2，cos(V1,V2)≈0.99）——断言 `disambiguation_candidates` 为空（直接复用，无需裁决）、图查询同名实体只有一个 Organization 节点（`MATCH (o:Organization {name:'腾讯'})` 唯一，且 `Tencent` 在 aliases）。向量用测试内固定值。
 
-- [ ] **Step 2: README 双语同步**
+- [x] **Step 2: README 双语同步**
 
 中文消歧闭环小节追加：
 
@@ -398,7 +398,7 @@ embedding 向量，Agent 后续块可直接比对同一向量空间。
 
 英文对应段落同步。
 
-- [ ] **Step 3: CHANGELOG Unreleased 追加**
+- [x] **Step 3: CHANGELOG Unreleased 追加**
 
 ```markdown
 ### Added
@@ -406,7 +406,7 @@ embedding 向量，Agent 后续块可直接比对同一向量空间。
   服务端余弦计算），跨语言/音译重复（腾讯/Tencent）自动归一或回流裁决
 ```
 
-- [ ] **Step 4: 全量回归（含真实 e2e）+ 提交**
+- [x] **Step 4: 全量回归（含真实 e2e）+ 提交**
 
 ```bash
 docker run -d --name kg-mcp-emb -p 17687:7687 -e NEO4J_AUTH=neo4j/emb-pass neo4j:5

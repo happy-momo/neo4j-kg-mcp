@@ -216,6 +216,13 @@ Agent（或用户）随后做语义裁决：`merge_entities` 把 suspect 合并�
 相关性裁剪（子串命中 → 相似名 → 创建序兜底，上限 40 条）而非全量 registry，
 长文档场景下上下文规模保持稳定。
 
+**Embedding 通道（可选）**：字符串相似度抓不住跨语言/音译重复（腾讯/Tencent、谷歌/Google）。
+提交三元组时可附带 `head_mention_embedding` / `tail_mention_embedding`——向量由宿主 Agent
+的 embedding 能力产出，服务器零模型依赖，只做确定性余弦计算：cos ≥ 0.92 直接复用已有实体
+并收编别名（不回流裁决）；0.80–0.92 并入 suspect 候选回流裁决。响应的 `known_entities`
+会带出已有实体的 embedding 向量，Agent 后续块可直接在同一向量空间比对。不传该字段时行为
+与纯字符串通道完全一致。
+
 ---
 
 ## 架构

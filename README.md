@@ -259,6 +259,16 @@ suspect genuinely distinct. Per-chunk `known_entities` payloads are relevance-pr
 (substring hits → similar names → recency fill, capped at 40) instead of returning
 the full registry, keeping the context stable on long documents.
 
+**Embedding channel (optional)**: string similarity can't catch cross-language or
+transliterated duplicates (腾讯/Tencent, 谷歌/Google). Optionally attach
+`head_mention_embedding` / `tail_mention_embedding` to submitted triples — vectors
+are produced by the host agent's own embedding capability; the server stays
+model-free and only computes deterministic cosine similarity: cos ≥ 0.92 reuses the
+existing entity directly (alias absorbed, no adjudication round-trip); 0.80–0.92
+feeds the suspect flow for adjudication. `known_entities` responses carry existing
+entities' embedding vectors so later chunks can compare in the same vector space.
+Omitting the field keeps behavior identical to the string-only channel.
+
 ---
 
 ## Architecture

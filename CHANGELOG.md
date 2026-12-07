@@ -8,6 +8,8 @@
 ### Added
 - 分块可配置 overlap 窗口（默认 200 字符，0 关闭），跨块边界事实与指代不再丢失
 - 抽取效果评估基准：golden set + P/R/F1 评估器（CI 管线回归 F1=1.0 + Agent 社区基准模式）
+- 实体消歧 Embedding 通道：submit_triples 支持可选 mention_embedding（宿主 Agent 产向量，
+  服务端零模型依赖做余弦计算），跨语言/音译重复（腾讯/Tencent）自动归一或回流裁决
 
 ## [0.1.0] - 2026-12-07
 
