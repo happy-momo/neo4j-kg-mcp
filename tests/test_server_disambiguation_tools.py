@@ -1,6 +1,6 @@
 """server 层消歧闭环测试：响应字段 + merge/confirm 工具"""
-import sys
 import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 

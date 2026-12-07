@@ -4,8 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from kg_mcp.entity_similarity import similar, find_candidates
-
+from kg_mcp.entity_similarity import find_candidates, similar
 
 REGISTRY = {
     "org:aaa": {"entity_id": "org:aaa", "type": "Organization", "name": "智谱AI", "aliases": ["智谱华章"]},

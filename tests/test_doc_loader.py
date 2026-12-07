@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from kg_mcp.doc_loader import smart_text_segmentation, load_and_chunk
+from kg_mcp.doc_loader import load_and_chunk, smart_text_segmentation
 
 
 class TestMaxChunkSizeInvariant:

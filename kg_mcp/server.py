@@ -22,7 +22,6 @@ Neo4j-Graph-MCP Server 入口
 import argparse
 import hashlib
 import logging
-import os
 import re
 import sys
 import time
@@ -32,10 +31,14 @@ from typing import Optional
 # 保证以 `python -m kg_mcp.server` 或脚本方式运行时包可导入
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
 
-from kg_mcp.settings import Neo4jTarget, get_auth_token, get_env_neo4j_target
+from kg_mcp.cypher import generate_batch_queries
+from kg_mcp.doc_loader import load_and_chunk
+from kg_mcp.entity_similarity import similar
+from kg_mcp.extraction_store import extraction_store
+from kg_mcp.graph_store import graph_store
 from kg_mcp.schema_manager import (
     SCHEMA_TEMPLATES,
     SchemaValidationError,
@@ -43,11 +46,7 @@ from kg_mcp.schema_manager import (
     parse_and_validate_schema,
     validate_triples,
 )
-from kg_mcp.doc_loader import load_and_chunk
-from kg_mcp.cypher import generate_batch_queries
-from kg_mcp.entity_similarity import similar
-from kg_mcp.graph_store import graph_store
-from kg_mcp.extraction_store import extraction_store
+from kg_mcp.settings import Neo4jTarget, get_auth_token, get_env_neo4j_target
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("kg_mcp")
@@ -542,7 +541,8 @@ def resubmit_triples(job_id: str, triples: list) -> str:
 
     Args:
         job_id: start_extraction 返回的任务 ID
-        triples: 三元组数组，字段同 submit_triples（head/head_type/head_properties/relation/tail/tail_type/tail_properties）
+        triples: 三元组数组，字段同 submit_triples
+                 （head/head_type/head_properties/relation/tail/tail_type/tail_properties）
     """
     import json
 

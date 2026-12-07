@@ -1,6 +1,6 @@
 """端到端消歧闭环模拟：提交 → suspect 回流 → confirm/merge 裁决 → 结果验证"""
-import sys
 import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 

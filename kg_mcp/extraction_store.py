@@ -9,9 +9,9 @@
 写入幂等性由 Cypher MERGE 保证，重复提交同一块不会产生重复节点。
 """
 
+import hashlib
 import json
 import os
-import hashlib
 import re
 import time
 import uuid
@@ -19,9 +19,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from kg_mcp.settings import get_data_dir
-from kg_mcp.schema_manager import Schema
 from kg_mcp.entity_similarity import find_candidates
+from kg_mcp.schema_manager import Schema
+from kg_mcp.settings import get_data_dir
 
 
 @dataclass
@@ -144,7 +144,7 @@ class ExtractionStore:
                 evidence=data.get("evidence", {}),
                 write_stats=data.get("write_stats", {}),
             )
-        except (json.JSONDecodeError, KeyError) as e:
+        except (json.JSONDecodeError, KeyError):
             return None
 
     def list_jobs(self) -> List[Dict]:

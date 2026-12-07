@@ -95,7 +95,8 @@ print("=" * 64)
 print("STEP 3: 清库（确保可重复运行）+ start_extraction")
 print("=" * 64)
 # 直连清库（query_graph 白名单不允许 DELETE，属预期）
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase  # noqa: E402 — 脚本式布局，连接配置就绪后再导入
+
 wipe = GraphDatabase.driver(URI, auth=(USER, PASSWORD))
 with wipe.session() as s:
     s.run("MATCH (n) DETACH DELETE n")
@@ -244,8 +245,10 @@ print()
 print("=" * 64)
 print("STEP 8: 性能压测 —— 200 块 × 2 三元组/块（400 三元组，含 50% 跨块重复）")
 print("=" * 64)
+_perf_pad = ("该员工还参与了跨部门协作与内部培训，相关事项已在季度评审中备案记录，"
+             "同时承担新人导师职责。" * 2)
 perf_chunks = [
-    f"员工{i}在公司{i%20}任职，负责项目{i}，年度绩效考核为良好，获得团队认可。" + ("该员工还参与了跨部门协作与内部培训，相关事项已在季度评审中备案记录，同时承担新人导师职责。" * 2)
+    f"员工{i}在公司{i%20}任职，负责项目{i}，年度绩效考核为良好，获得团队认可。" + _perf_pad
     for i in range(200)
 ]
 with stage("start_extraction 200块"):
@@ -286,7 +289,8 @@ nodes = j(out)["records"][0]["nodes"]
 out = server.query_graph("MATCH ()-[r]->() RETURN count(r) AS rels")
 rels = j(out)["records"][0]["rels"]
 print(f"  [PERF] 压测后图规模: {nodes} 节点 / {rels} 边")
-check("压测图规模正确（业务图 6+压测 220 = 226 节点 / 5+200 = 205 边）", nodes == 226 and rels == 205, f"{nodes}/{rels}")
+check("压测图规模正确（业务图 6+压测 220 = 226 节点 / 5+200 = 205 边）",
+      nodes == 226 and rels == 205, f"{nodes}/{rels}")
 
 # 合并压测：合并两个有大量边的组织
 with stage("merge_entity_nodes 压测"):
