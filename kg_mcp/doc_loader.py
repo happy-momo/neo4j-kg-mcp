@@ -15,7 +15,7 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".txt"}
 
 
 def load_and_chunk(document: dict, max_chunk_size: int = 2000,
-                   min_chunk_size: int = 500) -> Tuple[List[str], Optional[str]]:
+                   min_chunk_size: int = 500, overlap: int = 200) -> Tuple[List[str], Optional[str]]:
     """
     加载文档并切分为文本块。
 
@@ -23,6 +23,8 @@ def load_and_chunk(document: dict, max_chunk_size: int = 2000,
         document: {"type": "path", "path": "..."} 或 {"type": "text", "content": "...", "name": "..."}
         max_chunk_size: 单块最大字符数
         min_chunk_size: 单块最小字符数
+        overlap: 相邻块重叠字符数（0 关闭）。后块开头为前块尾部原文的连续拼接，
+            保证跨块边界的事实与指代在相邻两块中都完整可定位
 
     Returns:
         (文本块列表, 错误信息)。成功时错误信息为 None。
@@ -57,12 +59,12 @@ def load_and_chunk(document: dict, max_chunk_size: int = 2000,
         sandbox_err = _check_sandbox(folder_path)
         if sandbox_err:
             return [], sandbox_err
-        return _load_folder(folder_path, max_chunk_size, min_chunk_size)
+        return _load_folder(folder_path, max_chunk_size, min_chunk_size, overlap)
 
     else:
         return [], f"不支持的 document.type: {doc_type!r}（可用: path / text / folder）"
 
-    chunks = smart_text_segmentation(text, max_chunk_size, min_chunk_size)
+    chunks = smart_text_segmentation(text, max_chunk_size, min_chunk_size, overlap)
     if not chunks:
         return [], f"文档 {name} 内容为空或无法解析"
 
@@ -103,7 +105,8 @@ def _validate_path(path_str: str) -> Optional[str]:
     return None
 
 
-def _load_folder(folder: Path, max_chunk_size: int, min_chunk_size: int) -> Tuple[List[str], Optional[str]]:
+def _load_folder(folder: Path, max_chunk_size: int, min_chunk_size: int,
+                 overlap: int = 200) -> Tuple[List[str], Optional[str]]:
     """批量加载文件夹内支持的文档（按文件名排序）"""
     all_chunks: List[str] = []
     files = sorted(
@@ -117,7 +120,7 @@ def _load_folder(folder: Path, max_chunk_size: int, min_chunk_size: int) -> Tupl
         if error:
             # 单个文件失败不阻断批量，跳过（错误记录在返回信息外，此处简化为跳过）
             continue
-        chunks = smart_text_segmentation(text, max_chunk_size, min_chunk_size)
+        chunks = smart_text_segmentation(text, max_chunk_size, min_chunk_size, overlap)
         all_chunks.extend(chunks)
     if not all_chunks:
         return [], f"文件夹中的文档均无法解析出有效文本: {folder}"
@@ -181,12 +184,21 @@ def _read_txt(path: Path) -> str:
 
 
 def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
-                            min_chunk_size: int = 500) -> List[str]:
+                            min_chunk_size: int = 500, overlap: int = 200) -> List[str]:
     """
-    智能文本切分：按段落分块、超长段落按句子切分、过小块合并。
+    智能文本切分：按段落分块、超长段落按句子切分、过小块合并、相邻块重叠回填。
 
     相比主项目版本：清洗时保留中英文标点（英文句号/逗号等），避免破坏英文语义。
+
+    overlap 语义：chunks[i] 开头的 overlap 个字符是上一块尾部原文的连续拼接
+    （无分隔符），使跨块边界的事实与指代在相邻两块中都完整可定位
+    （evidence_quote 的 find() 前提）。重叠计入 max_chunk_size 预算：
+    本块核心内容 ≤ max_chunk_size - overlap，总量不变量自动保持。
     """
+    if not (0 <= overlap < max_chunk_size):
+        raise ValueError(
+            f"overlap 必须满足 0 <= overlap < max_chunk_size（got overlap={overlap}, max={max_chunk_size}）"
+        )
     # 预处理：仅去除控制字符，保留实体关键字符（/ . : @ _ % + - 和货币符号等）。
     # 早期版本用白名单剥离特殊符号，会把 GLM-4→GLM4、SKU_123→SKU123、URL 与邮箱
     # 删得残缺，损害型号/SKU/电话等知识图谱高价值实体——改为保守清洗。
@@ -203,6 +215,9 @@ def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
 
     paragraphs = [p.strip() for p in cleaned.split('\n') if p.strip()]
 
+    # 核心内容预算：为重叠区预留空间，保证回填后任何块 ≤ max_chunk_size
+    budget = max_chunk_size - overlap
+
     chunks: List[str] = []
     current = ""
 
@@ -213,14 +228,14 @@ def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
             current = ""
 
     for para in paragraphs:
-        if len(para) > max_chunk_size:
+        if len(para) > budget:
             # 超长段落按句子切分（中英句末标点）
             sentences = [s.strip() for s in re.split(r'(?<=[。！？!?.;])\s*', para) if s.strip()]
             for sent in sentences:
-                if len(current) + len(sent) + 1 > max_chunk_size:
+                if len(current) + len(sent) + 1 > budget:
                     _flush()
                 current = f"{current} {sent}" if current else sent
-        elif len(current) + len(para) + 1 > max_chunk_size:
+        elif len(current) + len(para) + 1 > budget:
             _flush()
             current = para
         else:
@@ -231,19 +246,31 @@ def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
     # 合并过小的块
     merged: List[str] = []
     for chunk in chunks:
-        if merged and len(merged[-1]) + len(chunk) + 1 <= max_chunk_size:
+        if merged and len(merged[-1]) + len(chunk) + 1 <= budget:
             merged[-1] += " " + chunk
         else:
             merged.append(chunk)
 
-    # 把过小的块并入前块；合并后不得突破 max_chunk_size（此前无上限检查，
+    # 把过小的块并入前块；合并后不得突破 budget（此前无上限检查，
     # 会把全部短段落合并成一个远超 chunk_size 的巨块）
     final: List[str] = []
     for chunk in merged:
         if final and len(chunk) < min_chunk_size \
-                and len(final[-1]) + len(chunk) + 1 <= max_chunk_size:
+                and len(final[-1]) + len(chunk) + 1 <= budget:
             final[-1] += " " + chunk
         else:
             final.append(chunk)
+
+    # 重叠回填：每块开头拼接前块尾部原文（连续无分隔符），跨块边界的事实
+    # 在相邻两块中都完整可定位（evidence_quote 的 find() 前提）。
+    # 回填后长度 = overlap + 核心(≤budget) ≤ max_chunk_size，不变量自动保持
+    if overlap > 0 and len(final) > 1:
+        backfilled: List[str] = []
+        for i, chunk in enumerate(final):
+            if i == 0:
+                backfilled.append(chunk)
+            else:
+                backfilled.append(final[i - 1][-overlap:] + chunk)
+        final = backfilled
 
     return final
