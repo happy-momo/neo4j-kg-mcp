@@ -230,7 +230,99 @@ class GraphStore:
             return pre + re.sub(r'\d+', str(effective), mid, count=1) + post
         return f"{compact} LIMIT {cap}"
 
-    # ---- 统计 ----
+    # ---- 消歧合并 ----
+
+    def merge_entity_nodes(self, source_id: str, target_id: str) -> Tuple[bool, str]:
+        """
+        把 source 实体节点合并进 target 实体节点（单事务，确定性）。
+
+        - source 的全部关系（出入）按类型迁移到 target（MERGE 去重，属性继承）
+        - source 的属性并入 target（target 已有键保留 target 值，非破坏）
+        - 删除 source 节点
+
+        Cypher 关系类型不能参数化，须先查出 source 参与的关系类型集，
+        类型经 sanitize_identifier 清洗后内插；端点 id 一律 $param。
+
+        Returns:
+            (成功?, 统计或错误文本)
+        """
+        if self._driver is None:
+            return False, "Neo4j 未配置。请先调用 configure_neo4j，" \
+                          "或在 MCP Server 环境变量中设置 NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD"
+        if source_id == target_id:
+            return False, "source 与 target 相同"
+
+        try:
+            with self._driver.session() as session:
+                tx = session.begin_transaction()
+                try:
+                    # 0) 读两侧属性（非破坏合并用）与 source 参与的关系类型集
+                    src_props: Dict = {}
+                    tgt_props: Dict = {}
+                    probe = tx.run(
+                        "MATCH (n) WHERE n.entity_id IN [$sid, $tid] "
+                        "RETURN n.entity_id AS eid, properties(n) AS p",
+                        sid=source_id, tid=target_id,
+                    )
+                    for row in probe:
+                        if row["eid"] == source_id:
+                            src_props = dict(row["p"] or {})
+                        elif row["eid"] == target_id:
+                            tgt_props = dict(row["p"] or {})
+
+                    rel_types = [
+                        row["t"] for row in tx.run(
+                            "MATCH (s {entity_id: $sid})-[r]-() "
+                            "RETURN DISTINCT type(r) AS t",
+                            sid=source_id,
+                        )
+                    ]
+
+                    moved = 0
+                    # 1) 按类型迁移关系（出边 + 入边；MERGE 保证 target 上
+                    #    同类型同终点的边不重复；原边属性继承后删除）
+                    for rel_type in rel_types:
+                        safe = sanitize_identifier(rel_type)
+                        if not safe:
+                            continue
+                        result = tx.run(
+                            f"MATCH (s {{entity_id: $sid}})-[r:{safe}]->(o) "
+                            f"MATCH (t {{entity_id: $tid}}) WHERE o <> t "
+                            f"MERGE (t)-[r2:{safe}]->(o) SET r2 += properties(r) "
+                            f"DELETE r",
+                            sid=source_id, tid=target_id,
+                        )
+                        counters = result.consume().counters
+                        moved += counters.relationships_created
+                        result = tx.run(
+                            f"MATCH (s {{entity_id: $sid}})<-[r:{safe}]-(o) "
+                            f"MATCH (t {{entity_id: $tid}}) WHERE o <> t "
+                            f"MERGE (o)-[r2:{safe}]->(t) SET r2 += properties(r) "
+                            f"DELETE r",
+                            sid=source_id, tid=target_id,
+                        )
+                        counters = result.consume().counters
+                        moved += counters.relationships_created
+
+                    # 2) 属性非破坏合并（target 缺失的键才写）+ 删 source
+                    missing = {k: v for k, v in src_props.items() if k not in tgt_props}
+                    result = tx.run(
+                        "MATCH (s {entity_id: $sid}), (t {entity_id: $tid}) "
+                        "SET t += $missing "
+                        "DETACH DELETE s",
+                        sid=source_id, tid=target_id,
+                        missing=missing,
+                    )
+                    summary = result.consume()
+                    if summary.counters:
+                        pass  # 删除统计不外显，moved 已含迁移计数
+                    tx.commit()
+                except Exception:
+                    tx.rollback()
+                    raise
+        except Exception as e:
+            return False, f"合并事务失败: {e}"
+        return True, f"迁移关系 {moved} 条，合并属性 {len(missing)} 个"
 
     def get_statistics(self) -> Dict:
         """图谱统计（节点/关系按类型计数）"""
