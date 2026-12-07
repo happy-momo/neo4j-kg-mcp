@@ -21,6 +21,7 @@ from typing import Dict, List, Optional
 
 from kg_mcp.settings import get_data_dir
 from kg_mcp.schema_manager import Schema
+from kg_mcp.entity_similarity import find_candidates
 
 
 @dataclass
@@ -236,9 +237,18 @@ class ExtractionStore:
         }
         return json.dumps(normalized, ensure_ascii=False, sort_keys=True, default=str)
 
+    # 相似度候选阈值与 top_k（类级常量，便于调参）
+    SUSPECT_THRESHOLD = 0.72
+    SUSPECT_TOP_K = 3
+
     def resolve_entity(self, job: JobState, entity_type: str,
                        mention: str, explicit_id: Optional[str] = None) -> Dict:
-        """按作业内别名或规范 ID 消歧实体。"""
+        """按作业内别名或规范 ID 消歧实体。
+
+        未精确命中时先做相似度预判：相似度 >= SUSPECT_THRESHOLD 的已有实体
+        作为候选快照存入新实体（status=suspect_duplicate），由 Agent 通过
+        confirm_entities / merge_entities 裁决；无候选才新建 plain candidate。
+        """
         mention = str(mention).strip()
         normalized = re.sub(r"\s+", "", mention).lower()
 
@@ -262,17 +272,56 @@ class ExtractionStore:
                     entry.setdefault("aliases", []).append(mention)
                 return entry
 
+        # 相似度预判：有候选 → 建 suspect_duplicate（不直接定论，候选回流给 Agent）
+        candidates = find_candidates(
+            mention, job.entity_registry, entity_type,
+            threshold=self.SUSPECT_THRESHOLD, top_k=self.SUSPECT_TOP_K,
+        )
         seed = f"{entity_type}:{normalized}".encode("utf-8")
         entity_id = f"{entity_type.lower()}:{hashlib.sha1(seed).hexdigest()[:12]}"
-        entry = {
-            "entity_id": entity_id,
-            "type": entity_type,
-            "name": mention,
-            "aliases": [mention],
-            "status": "candidate",
-        }
+        if candidates:
+            entry = {
+                "entity_id": entity_id,
+                "type": entity_type,
+                "name": mention,
+                "aliases": [mention],
+                "status": "suspect_duplicate",
+                "disambiguation": candidates,
+            }
+        else:
+            entry = {
+                "entity_id": entity_id,
+                "type": entity_type,
+                "name": mention,
+                "aliases": [mention],
+                "status": "candidate",
+            }
         job.entity_registry[entity_id] = entry
         return entry
+
+    def confirm_distinct(self, job: JobState, entity_id: str) -> bool:
+        """Agent 裁决"确是不同实体"：suspect_duplicate → confirmed；不存在返回 False"""
+        entry = job.entity_registry.get(entity_id)
+        if not entry:
+            return False
+        if entry.get("status") == "suspect_duplicate":
+            entry["status"] = "confirmed"
+            job.updated_at = time.time()
+            self._save(job)
+        return True
+
+    def collect_disambiguation_candidates(self, job: JobState) -> List[Dict]:
+        """收集 job 内全部未裁决的 suspect_duplicate 实体及其候选快照"""
+        out = []
+        for entity_id, entry in job.entity_registry.items():
+            if entry.get("status") == "suspect_duplicate":
+                out.append({
+                    "new_mention": entry.get("name", ""),
+                    "new_type": entry.get("type", ""),
+                    "new_entity_id": entity_id,
+                    "candidates": entry.get("disambiguation", []),
+                })
+        return out
 
     def _save(self, job: JobState):
         """原子写落盘"""

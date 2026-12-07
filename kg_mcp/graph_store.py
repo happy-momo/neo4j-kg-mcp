@@ -142,7 +142,7 @@ class GraphStore:
         "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE",
         "LOAD", "FOREACH", "DROP", "INDEX", "CONSTRAINT",
     )
-    _ALLOWED_START = ("MATCH", "OPTIONAL", "WITH", "RETURN", "UNWIND")
+    _ALLOWED_START = ("MATCH", "OPTIONAL", "WITH", "RETURN", "UNWIND", "SHOW")
     # 纯只读系统程序（允许 CALL 开头），其余 CALL / 匿名事务 / dbms 变更一律拒绝
     _ALLOWED_DB_CALLS = (
         "CALL DB.LABELS()",
@@ -166,7 +166,8 @@ class GraphStore:
         执行只读 Cypher 查询。
 
         白名单策略：
-        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头，或为受允许的 CALL db.* 只读程序
+        - 必须以 MATCH/OPTIONAL/WITH/RETURN/UNWIND/SHOW 开头，或为受允许的 CALL db.* 只读程序
+          （Neo4j 5 已移除 db.schema/db.indexes/db.constraints，元数据查询走 SHOW *）
         - 命中禁止关键字（词边界匹配）即拒绝
         - 无论查询是否自带 LIMIT，都强制夹紧到单次查询上限
 
@@ -191,6 +192,10 @@ class GraphStore:
             # dbms.* 变更/危险操作即使看似 db. 开头也拒绝
             if any(k in upper for k in self._FORBIDDEN_DBMS):
                 return [], "CALL 中禁止使用 dbms 变更操作"
+        elif upper.startswith("SHOW"):
+            # SHOW INDEXES / SHOW CONSTRAINTS / SHOW PROCEDURES 等
+            # （Neo4j 5 移除了 db.indexes/db.constraints/db.schema，改用 SHOW）
+            pass  # SHOW 全部为目录/元数据查询，天然只读；走通用禁词检查
         else:
             first_word = re.match(r'[A-Za-z]+', upper)
             if not first_word or first_word.group(0) not in self._ALLOWED_START:
@@ -218,8 +223,22 @@ class GraphStore:
         except Exception as e:
             return [], f"查询执行失败: {e}"
 
+    # standalone db.* 程序的 YIELD 列名（Neo4j 5 不接受 CALL 后 YIELD *，
+    # 显式列名才合法；这些程序均只返回单列）
+    _DB_CALL_YIELD_COLUMNS = {
+        "DB.LABELS": "label",
+        "DB.RELATIONSHIPTYPES": "relationshipType",
+        "DB.INDEXES": "name",
+        "DB.CONSTRAINTS": "name",
+        "DB.SCHEMA": "statement",
+    }
+
     def _clamp_limit(self, compact: str, upper: str, requested: int) -> str:
-        """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。"""
+        """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。
+
+        standalone CALL（如 CALL db.labels()）不能直接接 LIMIT，且 Neo4j 5
+        不接受 CALL 后 YIELD *——按程序名包一层显式 YIELD <列> RETURN * 再夹紧。
+        """
         cap = min(max(1, int(requested)), self._MAX_READ_LIMIT)
         m = re.search(r'\bLIMIT\s+(\d+)', compact, flags=re.IGNORECASE)
         if m:
@@ -228,9 +247,121 @@ class GraphStore:
             # 仅替换 LIMIT 后的数值（保留其余查询结构）
             pre, mid, post = compact[: m.start()], m.group(0), compact[m.end():]
             return pre + re.sub(r'\d+', str(effective), mid, count=1) + post
+        if compact.upper().startswith("CALL") \
+                and not re.search(r'\bYIELD\b', upper) \
+                and not re.search(r'\bRETURN\b', upper):
+            # standalone CALL：补显式 YIELD 列（程序名去括号匹配）
+            proc = upper.split("(")[0].strip()  # e.g. "CALL DB.LABELS"
+            proc_name = proc.replace("CALL", "").strip()
+            column = None
+            for key, col in self._DB_CALL_YIELD_COLUMNS.items():
+                if proc_name.startswith(key):
+                    column = col
+                    break
+            if column:
+                return f"{compact} YIELD {column} RETURN * LIMIT {cap}"
+            # 未知程序保守回退：不夹紧 LIMIT（白名单已保证只读程序）
+            return compact
+        if compact.upper().startswith("SHOW") \
+                and not re.search(r'\bYIELD\b', upper) \
+                and not re.search(r'\bRETURN\b', upper):
+            # SHOW 命令不能直接接 LIMIT，但支持 YIELD *：包一层再夹紧
+            return f"{compact} YIELD * RETURN * LIMIT {cap}"
         return f"{compact} LIMIT {cap}"
 
-    # ---- 统计 ----
+    # ---- 消歧合并 ----
+
+    def merge_entity_nodes(self, source_id: str, target_id: str) -> Tuple[bool, str]:
+        """
+        把 source 实体节点合并进 target 实体节点（单事务，确定性）。
+
+        - source 的全部关系（出入）按类型迁移到 target（MERGE 去重，属性继承）
+        - source 的属性并入 target（target 已有键保留 target 值，非破坏）
+        - 删除 source 节点
+
+        Cypher 关系类型不能参数化，须先查出 source 参与的关系类型集，
+        类型经 sanitize_identifier 清洗后内插；端点 id 一律 $param。
+
+        Returns:
+            (成功?, 统计或错误文本)
+        """
+        if self._driver is None:
+            return False, "Neo4j 未配置。请先调用 configure_neo4j，" \
+                          "或在 MCP Server 环境变量中设置 NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD"
+        if source_id == target_id:
+            return False, "source 与 target 相同"
+
+        try:
+            with self._driver.session() as session:
+                tx = session.begin_transaction()
+                try:
+                    # 0) 读两侧属性（非破坏合并用）与 source 参与的关系类型集
+                    src_props: Dict = {}
+                    tgt_props: Dict = {}
+                    probe = tx.run(
+                        "MATCH (n) WHERE n.entity_id IN [$sid, $tid] "
+                        "RETURN n.entity_id AS eid, properties(n) AS p",
+                        sid=source_id, tid=target_id,
+                    )
+                    for row in probe:
+                        if row["eid"] == source_id:
+                            src_props = dict(row["p"] or {})
+                        elif row["eid"] == target_id:
+                            tgt_props = dict(row["p"] or {})
+
+                    rel_types = [
+                        row["t"] for row in tx.run(
+                            "MATCH (s {entity_id: $sid})-[r]-() "
+                            "RETURN DISTINCT type(r) AS t",
+                            sid=source_id,
+                        )
+                    ]
+
+                    moved = 0
+                    # 1) 按类型迁移关系（出边 + 入边；MERGE 保证 target 上
+                    #    同类型同终点的边不重复；原边属性继承后删除）
+                    for rel_type in rel_types:
+                        safe = sanitize_identifier(rel_type)
+                        if not safe:
+                            continue
+                        result = tx.run(
+                            f"MATCH (s {{entity_id: $sid}})-[r:{safe}]->(o) "
+                            f"MATCH (t {{entity_id: $tid}}) WHERE o <> t "
+                            f"MERGE (t)-[r2:{safe}]->(o) SET r2 += properties(r) "
+                            f"DELETE r",
+                            sid=source_id, tid=target_id,
+                        )
+                        counters = result.consume().counters
+                        moved += counters.relationships_created
+                        result = tx.run(
+                            f"MATCH (s {{entity_id: $sid}})<-[r:{safe}]-(o) "
+                            f"MATCH (t {{entity_id: $tid}}) WHERE o <> t "
+                            f"MERGE (o)-[r2:{safe}]->(t) SET r2 += properties(r) "
+                            f"DELETE r",
+                            sid=source_id, tid=target_id,
+                        )
+                        counters = result.consume().counters
+                        moved += counters.relationships_created
+
+                    # 2) 属性非破坏合并（target 缺失的键才写）+ 删 source
+                    missing = {k: v for k, v in src_props.items() if k not in tgt_props}
+                    result = tx.run(
+                        "MATCH (s {entity_id: $sid}), (t {entity_id: $tid}) "
+                        "SET t += $missing "
+                        "DETACH DELETE s",
+                        sid=source_id, tid=target_id,
+                        missing=missing,
+                    )
+                    summary = result.consume()
+                    if summary.counters:
+                        pass  # 删除统计不外显，moved 已含迁移计数
+                    tx.commit()
+                except Exception:
+                    tx.rollback()
+                    raise
+        except Exception as e:
+            return False, f"合并事务失败: {e}"
+        return True, f"迁移关系 {moved} 条，合并属性 {len(missing)} 个"
 
     def get_statistics(self) -> Dict:
         """图谱统计（节点/关系按类型计数）"""

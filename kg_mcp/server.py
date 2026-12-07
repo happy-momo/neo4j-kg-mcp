@@ -10,6 +10,8 @@ Neo4j-Graph-MCP Server 入口
 - resubmit_triples      重提被拒/修正后的三元组：重新校验写入，不移动块进度
 - get_job_status        任务进度
 - resume_extraction     断点续传
+- confirm_entities      消歧裁决：确认 suspect_duplicate 实体"确是不同实体"
+- merge_entities        消歧裁决：把 source 实体确定性合并进 target 实体
 - query_graph           只读 Cypher 查询（白名单）
 
 启动方式：
@@ -21,7 +23,9 @@ import argparse
 import hashlib
 import logging
 import os
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +45,7 @@ from kg_mcp.schema_manager import (
 )
 from kg_mcp.doc_loader import load_and_chunk
 from kg_mcp.cypher import generate_batch_queries
+from kg_mcp.entity_similarity import similar
 from kg_mcp.graph_store import graph_store
 from kg_mcp.extraction_store import extraction_store
 
@@ -160,6 +165,67 @@ def _build_extraction_instructions(schema) -> str:
     )
 
 
+def _prune_known_entities(chunk_text: str, registry: dict,
+                          max_entities: int = 40) -> list:
+    """
+    实体表 Top-K 相关性裁剪（确定性，零语义）。
+
+    解决已知问题：全量回传 entity_registry 在长任务里线性膨胀，稀释 LLM 注意力
+    （lost in the middle）。裁剪优先级：子串命中 > 相似 > 创建序兜底；
+    保证实体表永不完全为空。
+    """
+    if not registry:
+        return []
+
+    # 1) 子串命中：name/alias 出现在当前块文本里（双向任一）——最可能涉及的实体
+    #    注意空串包含恒真（"" in s == True），两侧都须非空
+    substring_ids: list = []
+    for entity_id, entry in registry.items():
+        names = [entry.get("name", "")] + list(entry.get("aliases", []))
+        if chunk_text and any(n and (n in chunk_text or chunk_text in n) for n in names):
+            substring_ids.append(entity_id)
+
+    # 2) 相似补齐：从块文本粗提词元（≥2 字），与实体名做字符串相似度
+    similar_ids: list = []
+    tokens = [t for t in re.split(r'[^\w一-鿿]+', chunk_text) if len(t) >= 2]
+    if len(substring_ids) < max_entities and tokens:
+        for entity_id, entry in registry.items():
+            if entity_id in substring_ids:
+                continue
+            names = [entry.get("name", "")] + list(entry.get("aliases", []))
+            best = max((similar(t, n) for t in tokens for n in names if n), default=0.0)
+            if best >= 0.6:
+                similar_ids.append(entity_id)
+
+    relevant = substring_ids + [i for i in similar_ids if i not in substring_ids]
+
+    # 3) 兜底：按创建序补齐到 max(10, 总数//4)
+    floor = max(10, len(registry) // 4)
+    for entity_id in registry:
+        if len(relevant) >= floor:
+            break
+        if entity_id not in relevant:
+            relevant.append(entity_id)
+
+    relevant = relevant[:max_entities]
+
+    substring_set = set(substring_ids)
+    similar_set = set(similar_ids)
+    out = []
+    for entity_id in relevant:
+        entry = registry[entity_id]
+        out.append({
+            "entity_id": entity_id,
+            "name": entry.get("name", ""),
+            "type": entry.get("type", ""),
+            "aliases": entry.get("aliases", []),
+            "relevance": ("substring" if entity_id in substring_set
+                          else "similar" if entity_id in similar_set
+                          else "recent"),
+        })
+    return out
+
+
 def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
     """组装返回给 Agent 的下一块信息；已完成返回 None"""
     if chunk_index is None or chunk_index >= job.total_chunks:
@@ -168,19 +234,12 @@ def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
     if chunk_index > 0:
         previous = job.chunk_texts[chunk_index - 1]
         chunk_context = previous[-300:] if len(previous) > 300 else previous
+    chunk_text = job.chunk_texts[chunk_index]
     return {
         "chunk_index": chunk_index,
-        "chunk_text": job.chunk_texts[chunk_index],
+        "chunk_text": chunk_text,
         "chunk_context": chunk_context,
-        "known_entities": [
-            {
-                "entity_id": entity_id,
-                "name": entry["name"],
-                "type": entry["type"],
-                "aliases": entry.get("aliases", []),
-            }
-            for entity_id, entry in job.entity_registry.items()
-        ],
+        "known_entities": _prune_known_entities(chunk_text, job.entity_registry),
         "instructions": _build_extraction_instructions_from_schema_yaml(job.schema_yaml),
     }
 
@@ -456,6 +515,7 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
             item for item in semantic_rejected
         ],
         "write_errors": write_errors,
+        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
     }
     nxt = job.pending_chunks()
     response["chunks_remaining"] = len(nxt)
@@ -538,6 +598,7 @@ def resubmit_triples(job_id: str, triples: list) -> str:
             {"triple": r.triple, "reason": r.reason} for r in validation.rejected
         ],
         "write_errors": write_errors,
+        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
         "note": (
             "本次重写不计入块进度；已接受的写入库（MERGE 幂等），"
             "仍有拒绝的按 reason 修正后可再次 resubmit_triples"
@@ -588,6 +649,100 @@ def resume_extraction(job_id: str) -> str:
         "chunks_remaining": len(pending),
         **payload,
         "next_step": f"抽取后调用 submit_triples(job_id, {pending[0]}, triples)",
+    }, ensure_ascii=False)
+
+
+# ==================== 4.5 消歧裁决 ====================
+
+@mcp.tool()
+def confirm_entities(job_id: str, entity_ids: list) -> str:
+    """裁决 suspect_duplicate 实体"确是不同实体"：状态置为 confirmed，不再回流。
+
+    Args:
+        job_id: 任务 ID
+        entity_ids: 要确认为独立实体的 entity_id 列表（来自 submit_triples
+                    响应中 disambiguation_candidates 的 new_entity_id）
+    """
+    import json
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+    if not isinstance(entity_ids, list) or not entity_ids:
+        return "entity_ids 必须是非空数组"
+
+    confirmed = 0
+    for eid in entity_ids:
+        if extraction_store.confirm_distinct(job, str(eid)):
+            confirmed += 1
+    remaining = extraction_store.collect_disambiguation_candidates(job)
+    return json.dumps({
+        "confirmed": confirmed,
+        "pending_disambiguation": len(remaining),
+        "disambiguation_candidates": remaining,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def merge_entities(job_id: str, source_entity_id: str, target_entity_id: str) -> str:
+    """把 source 实体合并进 target 实体（消歧裁决"是同一实体"后调用）。
+
+    服务器做确定性合并：Neo4j 中 source 的全部关系与属性迁到 target 后删除
+    source 节点；registry 中 source 的 name/aliases 并入 target，删除 source。
+    source 与 target 必须同 type；图合并失败则 registry 不变更。
+
+    Args:
+        job_id: 任务 ID
+        source_entity_id: 被合并（随后删除）的实体
+        target_entity_id: 保留的实体
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    job = extraction_store.load_job(job_id)
+    if job is None:
+        return f"任务不存在: {job_id}"
+
+    source = job.entity_registry.get(source_entity_id)
+    target = job.entity_registry.get(target_entity_id)
+    if not source or not target:
+        return json.dumps({"error": "实体不存在", "merged": False}, ensure_ascii=False)
+    if source_entity_id == target_entity_id:
+        return json.dumps({"error": "source 与 target 相同", "merged": False}, ensure_ascii=False)
+    if source.get("type") != target.get("type"):
+        return json.dumps({
+            "error": f"类型不同: {source.get('type')} vs {target.get('type')}",
+            "merged": False,
+        }, ensure_ascii=False)
+
+    # 1) 图层合并（失败则中止，registry 保持不变）
+    ok, msg = graph_store.merge_entity_nodes(source_entity_id, target_entity_id)
+    if not ok:
+        return json.dumps({"error": f"图合并失败: {msg}", "merged": False}, ensure_ascii=False)
+
+    # 2) registry 合并：name/aliases 收编，删除 source
+    target.setdefault("aliases", [])
+    if source.get("name") and source["name"] not in target["aliases"] \
+            and source["name"] != target["name"]:
+        target["aliases"].append(source["name"])
+    for alias in source.get("aliases", []):
+        if alias not in target["aliases"] and alias != target["name"]:
+            target["aliases"].append(alias)
+    target["status"] = "confirmed"
+    del job.entity_registry[source_entity_id]
+    job.updated_at = time.time()
+    extraction_store._save(job)
+
+    remaining = extraction_store.collect_disambiguation_candidates(job)
+    return json.dumps({
+        "merged": True,
+        "target_entity_id": target_entity_id,
+        "target_aliases": target["aliases"],
+        "pending_disambiguation": len(remaining),
+        "disambiguation_candidates": remaining,
     }, ensure_ascii=False)
 
 

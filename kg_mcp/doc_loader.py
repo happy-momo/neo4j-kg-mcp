@@ -236,11 +236,14 @@ def smart_text_segmentation(text: str, max_chunk_size: int = 2000,
         else:
             merged.append(chunk)
 
+    # 把过小的块并入前块；合并后不得突破 max_chunk_size（此前无上限检查，
+    # 会把全部短段落合并成一个远超 chunk_size 的巨块）
     final: List[str] = []
     for chunk in merged:
-        if len(chunk) >= min_chunk_size or not final:
-            final.append(chunk)
-        else:
+        if final and len(chunk) < min_chunk_size \
+                and len(final[-1]) + len(chunk) + 1 <= max_chunk_size:
             final[-1] += " " + chunk
+        else:
+            final.append(chunk)
 
     return final
