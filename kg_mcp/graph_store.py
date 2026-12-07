@@ -219,7 +219,11 @@ class GraphStore:
             return [], f"查询执行失败: {e}"
 
     def _clamp_limit(self, compact: str, upper: str, requested: int) -> str:
-        """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。"""
+        """把查询中已有的 LIMIT 值夹紧到 min(请求值, _MAX_READ_LIMIT)；无 LIMIT 则追加。
+
+        standalone CALL（如 CALL db.labels()）不能直接接 LIMIT（Neo4j 语法要求
+        CALL 后必须 YIELD/RETURN），无 LIMIT 时包一层 YIELD * RETURN * 再夹紧。
+        """
         cap = min(max(1, int(requested)), self._MAX_READ_LIMIT)
         m = re.search(r'\bLIMIT\s+(\d+)', compact, flags=re.IGNORECASE)
         if m:
@@ -228,6 +232,11 @@ class GraphStore:
             # 仅替换 LIMIT 后的数值（保留其余查询结构）
             pre, mid, post = compact[: m.start()], m.group(0), compact[m.end():]
             return pre + re.sub(r'\d+', str(effective), mid, count=1) + post
+        if compact.upper().startswith("CALL") \
+                and not re.search(r'\bYIELD\b', upper) \
+                and not re.search(r'\bRETURN\b', upper):
+            # standalone CALL：包一层 YIELD * RETURN * 才能接 LIMIT
+            return f"{compact} YIELD * RETURN * LIMIT {cap}"
         return f"{compact} LIMIT {cap}"
 
     # ---- 消歧合并 ----
