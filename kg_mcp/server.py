@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -44,6 +45,7 @@ from kg_mcp.schema_manager import (
 )
 from kg_mcp.doc_loader import load_and_chunk
 from kg_mcp.cypher import generate_batch_queries
+from kg_mcp.entity_similarity import similar
 from kg_mcp.graph_store import graph_store
 from kg_mcp.extraction_store import extraction_store
 
@@ -163,6 +165,67 @@ def _build_extraction_instructions(schema) -> str:
     )
 
 
+def _prune_known_entities(chunk_text: str, registry: dict,
+                          max_entities: int = 40) -> list:
+    """
+    实体表 Top-K 相关性裁剪（确定性，零语义）。
+
+    解决已知问题：全量回传 entity_registry 在长任务里线性膨胀，稀释 LLM 注意力
+    （lost in the middle）。裁剪优先级：子串命中 > 相似 > 创建序兜底；
+    保证实体表永不完全为空。
+    """
+    if not registry:
+        return []
+
+    # 1) 子串命中：name/alias 出现在当前块文本里（双向任一）——最可能涉及的实体
+    #    注意空串包含恒真（"" in s == True），两侧都须非空
+    substring_ids: list = []
+    for entity_id, entry in registry.items():
+        names = [entry.get("name", "")] + list(entry.get("aliases", []))
+        if chunk_text and any(n and (n in chunk_text or chunk_text in n) for n in names):
+            substring_ids.append(entity_id)
+
+    # 2) 相似补齐：从块文本粗提词元（≥2 字），与实体名做字符串相似度
+    similar_ids: list = []
+    tokens = [t for t in re.split(r'[^\w一-鿿]+', chunk_text) if len(t) >= 2]
+    if len(substring_ids) < max_entities and tokens:
+        for entity_id, entry in registry.items():
+            if entity_id in substring_ids:
+                continue
+            names = [entry.get("name", "")] + list(entry.get("aliases", []))
+            best = max((similar(t, n) for t in tokens for n in names if n), default=0.0)
+            if best >= 0.6:
+                similar_ids.append(entity_id)
+
+    relevant = substring_ids + [i for i in similar_ids if i not in substring_ids]
+
+    # 3) 兜底：按创建序补齐到 max(10, 总数//4)
+    floor = max(10, len(registry) // 4)
+    for entity_id in registry:
+        if len(relevant) >= floor:
+            break
+        if entity_id not in relevant:
+            relevant.append(entity_id)
+
+    relevant = relevant[:max_entities]
+
+    substring_set = set(substring_ids)
+    similar_set = set(similar_ids)
+    out = []
+    for entity_id in relevant:
+        entry = registry[entity_id]
+        out.append({
+            "entity_id": entity_id,
+            "name": entry.get("name", ""),
+            "type": entry.get("type", ""),
+            "aliases": entry.get("aliases", []),
+            "relevance": ("substring" if entity_id in substring_set
+                          else "similar" if entity_id in similar_set
+                          else "recent"),
+        })
+    return out
+
+
 def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
     """组装返回给 Agent 的下一块信息；已完成返回 None"""
     if chunk_index is None or chunk_index >= job.total_chunks:
@@ -171,19 +234,12 @@ def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
     if chunk_index > 0:
         previous = job.chunk_texts[chunk_index - 1]
         chunk_context = previous[-300:] if len(previous) > 300 else previous
+    chunk_text = job.chunk_texts[chunk_index]
     return {
         "chunk_index": chunk_index,
-        "chunk_text": job.chunk_texts[chunk_index],
+        "chunk_text": chunk_text,
         "chunk_context": chunk_context,
-        "known_entities": [
-            {
-                "entity_id": entity_id,
-                "name": entry["name"],
-                "type": entry["type"],
-                "aliases": entry.get("aliases", []),
-            }
-            for entity_id, entry in job.entity_registry.items()
-        ],
+        "known_entities": _prune_known_entities(chunk_text, job.entity_registry),
         "instructions": _build_extraction_instructions_from_schema_yaml(job.schema_yaml),
     }
 
