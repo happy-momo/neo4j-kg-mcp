@@ -118,6 +118,7 @@ with stage("start_extraction"):
         document={"type": "text", "content": "\n".join(doc_chunks), "name": "org-report.txt"},
         schema=SCHEMA,
         chunk_size=500,
+        chunk_overlap=0,  # 本段固定块数/去重计数断言依赖无重叠分块；overlap 语义由单元测试覆盖
     )
 r = j(out)
 check("返回 job_id", "job_id" in r, out[:200])
@@ -254,7 +255,7 @@ perf_chunks = [
 with stage("start_extraction 200块"):
     out = server.start_extraction(
         document={"type": "text", "content": "\n".join(perf_chunks), "name": "perf.txt"},
-        schema=SCHEMA, chunk_size=200)
+        schema=SCHEMA, chunk_size=200, chunk_overlap=0)
 pr = j(out)
 perf_job = pr["job_id"]
 check("200 块", pr["total_chunks"] == 200, str(pr.get("total_chunks")))

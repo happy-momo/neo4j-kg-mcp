@@ -338,7 +338,7 @@ def validate_schema(schema_yaml: str) -> str:
 # ==================== 3. 抽取主循环 ====================
 
 @mcp.tool()
-def start_extraction(document: dict, schema, chunk_size: int = 2000) -> str:
+def start_extraction(document: dict, schema, chunk_size: int = 2000, chunk_overlap: int = 200) -> str:
     """开始知识抽取任务：解析文档、按 Schema 分块，返回第一个文本块。
 
     抽取本身由你（Agent/LLM）完成：读取返回的 chunk_text，产出三元组，
@@ -349,6 +349,8 @@ def start_extraction(document: dict, schema, chunk_size: int = 2000) -> str:
                   批量；或 {"type": "text", "content": "...", "name": "..."} 内联文本
         schema: YAML 字符串，或 {"template": "模板名"}（先经 validate_schema 校验）
         chunk_size: 单块最大字符数，默认 2000
+        chunk_overlap: 相邻块重叠字符数（0 关闭），默认 200。重叠区为前块尾部原文的
+                  连续拼接，跨块边界的事实与指代在相邻两块中都完整可定位
     """
     err = _ensure_graph_configured()
     if err:
@@ -360,8 +362,11 @@ def start_extraction(document: dict, schema, chunk_size: int = 2000) -> str:
 
     if not (200 <= chunk_size <= 8000):
         return "chunk_size 必须在 200-8000 之间"
+    if not (0 <= chunk_overlap < chunk_size):
+        return f"chunk_overlap 必须满足 0 <= chunk_overlap < chunk_size（got {chunk_overlap}, chunk_size={chunk_size}）"
 
-    chunks, err = load_and_chunk(document, max_chunk_size=chunk_size, min_chunk_size=min(500, chunk_size))
+    chunks, err = load_and_chunk(document, max_chunk_size=chunk_size,
+                                 min_chunk_size=min(500, chunk_size), overlap=chunk_overlap)
     if err:
         return f"文档加载失败: {err}"
     document_text = "\n".join(chunks)

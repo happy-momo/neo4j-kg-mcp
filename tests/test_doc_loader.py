@@ -12,24 +12,32 @@ class TestMaxChunkSizeInvariant:
         """短段落多、min 合并触发时，任何块都不得超过 max_chunk_size"""
         paras = [f"这是第{i}个段落，内容较短但独立。补充：{('细节说明%d。' % i) * 5}" for i in range(6)]
         text = "\n".join(paras)
-        chunks = smart_text_segmentation(text, max_chunk_size=200, min_chunk_size=200)
+        chunks = smart_text_segmentation(text, max_chunk_size=200, min_chunk_size=200, overlap=0)
         assert len(chunks) > 1, "短段落场景应产生多块"
         for c in chunks:
             assert len(c) <= 200, f"块长 {len(c)} 超过 max_chunk_size=200: {c[:50]}"
 
     def test_single_short_paragraphs_stay_split(self):
         text = "\n".join(["段落甲。" + "甲" * 150, "段落乙。" + "乙" * 150, "段落丙。" + "丙" * 150])
-        chunks = smart_text_segmentation(text, max_chunk_size=200, min_chunk_size=200)
+        chunks = smart_text_segmentation(text, max_chunk_size=200, min_chunk_size=200, overlap=0)
         assert len(chunks) >= 2
         assert all(len(c) <= 200 for c in chunks)
 
     def test_load_and_chunk_respects_chunk_size(self):
         doc = {"type": "text", "content": "\n".join(
             f"员工{i}在公司{i%3}任职，负责项目{i}，年度考核良好。" for i in range(10))}
-        chunks, err = load_and_chunk(doc, max_chunk_size=150, min_chunk_size=min(500, 150))
+        chunks, err = load_and_chunk(doc, max_chunk_size=150, min_chunk_size=min(500, 150), overlap=0)
         assert err is None
         assert len(chunks) >= 2
         assert all(len(c) <= 150 for c in chunks), [len(c) for c in chunks]
+
+    def test_max_invariant_with_overlap_enabled(self):
+        """开启 overlap 时块长不变量同样成立（回填后 ≤ max）"""
+        paras = [f"这是第{i}个段落，内容较长一些以便分块。补充：{('细节说明%d。' % i) * 8}" for i in range(8)]
+        text = "\n".join(paras)
+        chunks = smart_text_segmentation(text, max_chunk_size=300, min_chunk_size=100, overlap=80)
+        assert len(chunks) > 1
+        assert all(len(c) <= 300 for c in chunks), [len(c) for c in chunks]
 
 
 class TestClampLimitStandaloneCall:

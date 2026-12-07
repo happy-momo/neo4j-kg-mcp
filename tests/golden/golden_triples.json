@@ -1,0 +1,10 @@
+[
+  {"head": "张三", "head_type": "Person", "relation": "worksAt", "tail": "智谱AI", "tail_type": "Organization"},
+  {"head": "李四", "head_type": "Person", "relation": "worksAt", "tail": "智谱AI", "tail_type": "Organization"},
+  {"head": "李四", "head_type": "Person", "relation": "reportsTo", "tail": "张三", "tail_type": "Person"},
+  {"head": "王五", "head_type": "Person", "relation": "worksAt", "tail": "智谱AI", "tail_type": "Organization"},
+  {"head": "王五", "head_type": "Person", "relation": "manages", "tail": "张三", "tail_type": "Person"},
+  {"head": "赵六", "head_type": "Person", "relation": "worksAt", "tail": "阿里巴巴集团", "tail_type": "Organization"},
+  {"head": "智谱AI", "head_type": "Organization", "relation": "headquarteredIn", "tail": "北京", "tail_type": "Location"},
+  {"head": "阿里巴巴集团", "head_type": "Organization", "relation": "headquarteredIn", "tail": "杭州", "tail_type": "Location"}
+]
