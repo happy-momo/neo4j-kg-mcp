@@ -13,3 +13,6 @@ venv/
 
 # 本地草稿脚本（不入库；测试已入库到 tests/）
 scripts/
+# 本地工具缓存与 AI 助手工作目录（不入库）
+.claude/
+.ruff_cache/

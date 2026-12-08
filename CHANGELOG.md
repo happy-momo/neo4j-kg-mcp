@@ -10,6 +10,16 @@
 - 抽取效果评估基准：golden set + P/R/F1 评估器（CI 管线回归 F1=1.0 + Agent 社区基准模式）
 - 实体消歧 Embedding 通道：submit_triples 支持可选 mention_embedding（宿主 Agent 产向量，
   服务端零模型依赖做余弦计算），跨语言/音译重复（腾讯/Tencent）自动归一或回流裁决
+- 内置 Schema 模板扩至 10 个领域：新增电商零售、金融投资、网络安全威胁情报、
+  生物分子通路、软件系统架构、影视作品（含守卫测试：所有模板 YAML 必须通过本体校验）
+
+### Fixed
+- 子串别名不触发消歧：mention 与已有实体名/别名存在真子串包含时，无论相似度分值
+  一律回流 suspect 裁决（此前 containment×0.9 打分对短别名系统性偏低，
+  `涿县`/`腾讯` 等短别名静默新建重复节点）
+- embedding/canonical 复用后节点 name 被别名 mention 覆盖（last-write-wins）：
+  改为 coalesce 先到先得；registry 别名随写入同步进节点 `aliases` 属性；
+  merge_entities 后 source 主名收编进 target 的 `aliases` 节点属性
 
 ## [0.1.0] - 2026-12-07
 

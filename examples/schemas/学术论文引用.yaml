@@ -1,0 +1,19 @@
+entities:
+  - name: Paper
+    properties: [title, year, venue, doi]
+  - name: Author
+    properties: [name, affiliation, research_area]
+  - name: Journal
+    properties: [name, publisher, field]
+  - name: Conference
+    properties: [name, year, location]
+  - name: Institution
+    properties: [name, country, type]
+
+relationships:
+  - {head: Paper, relation: writtenBy, tail: Author}
+  - {head: Paper, relation: publishedIn, tail: Journal}
+  - {head: Paper, relation: presentedAt, tail: Conference}
+  - {head: Paper, relation: cites, tail: Paper}
+  - {head: Author, relation: affiliatedWith, tail: Institution}
+  - {head: Author, relation: collaboratesWith, tail: Author}

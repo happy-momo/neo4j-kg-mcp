@@ -1,0 +1,24 @@
+entities:
+  - name: Company
+    properties: [name, industry, registered_capital, founded_date]
+  - name: Person
+    properties: [name, role, nationality]
+  - name: Fund
+    properties: [name, fund_type, scale]
+  - name: FinancialProduct
+    properties: [name, product_type, risk_level, currency]
+  - name: StockEvent
+    properties: [event_type, round, amount, date]
+  - name: Location
+    properties: [name, country, region]
+
+relationships:
+  - {head: Person, relation: holdsSharesIn, tail: Company}
+  - {head: Company, relation: subsidiaryOf, tail: Company}
+  - {head: Person, relation: boardMemberOf, tail: Company}
+  - {head: Fund, relation: investsIn, tail: Company}
+  - {head: Fund, relation: investsInFund, tail: Fund}
+  - {head: Company, relation: capitalInjectionInto, tail: Fund}
+  - {head: StockEvent, relation: involvesCompany, tail: Company}
+  - {head: Company, relation: issues, tail: FinancialProduct}
+  - {head: Company, relation: locatedIn, tail: Location}

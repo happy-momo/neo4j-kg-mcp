@@ -85,3 +85,54 @@ class TestMergeEntityNodes:
             placeholders = set(_re.findall(r"\$(\w+)", query))
             for ph in placeholders:
                 assert ph in params, f"占位符 ${ph} 未参数化: {query[:60]}"
+
+
+class TestMergePreservesSourceNameAsAlias(TestMergeEntityNodes):
+    """图层合并应把 source.name 收进 target.aliases 属性（与 registry 收编对齐），
+    且 target.name 不被覆盖。缺省实现只做 SET t += $missing，source.name 因
+    target 已有 name 被丢弃 → 图层 aliases 恒为空。"""
+
+    def _run_merge(self, src_props, tgt_props):
+        gs, tx = self._store_with_mock_tx()
+        probe_row_src = {"eid": "org:src", "p": src_props}
+        probe_row_tgt = {"eid": "org:tgt", "p": tgt_props}
+        empty = MagicMock(consume=MagicMock(return_value=MagicMock(counters=_fake_counters())))
+        calls = []
+
+        def fake_run(query, **params):
+            calls.append((query, params))
+            if "properties(n)" in query:
+                return MagicMock(__iter__=lambda self: iter([probe_row_src, probe_row_tgt]))
+            if "RETURN DISTINCT type(r)" in query:
+                return MagicMock(__iter__=lambda self: iter([]))
+            return empty
+
+        tx.run.side_effect = fake_run
+        ok, msg = gs.merge_entity_nodes("org:src", "org:tgt")
+        assert ok is True
+        return calls
+
+    def test_source_name_appended_to_target_aliases(self):
+        calls = self._run_merge(
+            src_props={"name": "腾讯", "entity_id": "org:src"},
+            tgt_props={"name": "腾讯控股有限公司", "entity_id": "org:tgt"},
+        )
+        merge_calls = [(q, p) for q, p in calls if "SET t += $missing" in q]
+        assert merge_calls, "属性合并查询应执行"
+        query, params = merge_calls[0]
+        # 查询必须把 source.name 并进 target.aliases（list 协调），不能丢弃
+        assert "$merge_aliases" in query, f"合并查询应包含 aliases 收编子句: {query}"
+        assert params["merge_aliases"] == ["腾讯"]
+        # target.name 不被覆盖
+        assert "name" not in params["missing"]
+
+    def test_source_name_deduped_against_existing_aliases(self):
+        calls = self._run_merge(
+            src_props={"name": "腾讯", "entity_id": "org:src"},
+            tgt_props={"name": "腾讯控股有限公司", "entity_id": "org:tgt",
+                       "aliases": ["腾讯"]},
+        )
+        merge_calls = [(q, p) for q, p in calls if "SET t += $missing" in q]
+        query, params = merge_calls[0]
+        # 已有同名别名 → merge_aliases 为空列表（查询仍可执行，收编空集无操作）
+        assert params["merge_aliases"] == []

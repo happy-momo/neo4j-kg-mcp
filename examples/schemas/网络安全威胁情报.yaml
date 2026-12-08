@@ -1,0 +1,26 @@
+entities:
+  - name: ThreatActor
+    properties: [name, aliases, origin_country, motivation]
+  - name: Malware
+    properties: [name, family, platform, first_seen]
+  - name: Vulnerability
+    properties: [cve_id, cvss_score, severity, description]
+  - name: Indicator
+    properties: [value, type, confidence, first_seen]
+  - name: AttackTechnique
+    properties: [technique_id, name, tactic, description]
+  - name: TargetOrganization
+    properties: [name, industry, region]
+  - name: Campaign
+    properties: [name, time_range, description]
+
+relationships:
+  - {head: ThreatActor, relation: uses, tail: Malware}
+  - {head: ThreatActor, relation: exploits, tail: Vulnerability}
+  - {head: ThreatActor, relation: targets, tail: TargetOrganization}
+  - {head: ThreatActor, relation: conducts, tail: Campaign}
+  - {head: Malware, relation: leveragesVuln, tail: Vulnerability}
+  - {head: Malware, relation: communicatesWith, tail: Indicator}
+  - {head: Malware, relation: employs, tail: AttackTechnique}
+  - {head: Campaign, relation: focusesOn, tail: TargetOrganization}
+  - {head: Campaign, relation: deploys, tail: Malware}

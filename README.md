@@ -1,5 +1,7 @@
 # neo4j-kg-mcp
 
+<!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
+
 **Neo4j Knowledge Graph MCP Server for AI Agents** — zero-LLM-config tool server that turns PDFs, Word, Excel and plain text into a Neo4j knowledge graph.
 
 <p align="center">
@@ -9,6 +11,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml"><img src="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://pypi.org/project/neo4j-kg-mcp/"><img src="https://img.shields.io/pypi/v/neo4j-kg-mcp?style=flat-square&color=3776AB" alt="PyPI"/></a>
+  <a href="https://ghcr.io/happy-momo/neo4j-kg-mcp"><img src="https://img.shields.io/badge/ghcr.io-happy--momo%2Fneo4j--kg--mcp-2496ED?style=flat-square&logo=docker" alt="GHCR"/></a>
   <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
@@ -40,7 +45,7 @@ It is the missing **graph construction** block for the MCP ecosystem:
 | 🔌 **MCP native** | 12 tools, 4 resources, 1 prompt; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
 | 🤖 **Agent = engine** | No embedded LLM, no API keys — extraction quality follows your platform's model |
 | 📚 **Multi-format documents** | PDF, DOCX/DOC, XLSX/XLS, TXT — single file, folder batch, or inline text |
-| 📝 **Ontology (Schema) management** | Preset templates + YAML; `validate_schema` returns structured errors the agent can fix iteratively |
+| 📝 **Ontology (Schema) management** | 10 ready-to-use domain templates (org/HR, supply chain, academic, healthcare, e-commerce, finance, threat intel, bio-molecular, software architecture, film & TV) + custom YAML; `validate_schema` returns structured errors the agent can fix iteratively |
 | 🧱 **Enforced constraints** | Entity types, relation types and endpoints are validated against your ontology before writing |
 | 🔢 **Typed properties** | Optional `{name, type}` property declarations preserve strings, numbers, booleans, and lists |
 | 🧹 **Triple de-duplication** | Repeated triples inside a submission are accepted once and reported separately |
@@ -107,7 +112,29 @@ Add this to your `.mcp.json`:
 
 No `NEO4J_*` env vars? Still fine — call `configure_neo4j` in the conversation and pass credentials there.
 
-### 3. WorkBuddy / Dify / n8n (Streamable HTTP)
+### 3. Docker (recommended for servers & platform integrations)
+
+The release pipeline publishes multi-arch images to GHCR:
+
+```bash
+# One-liner: start server (HTTP mode) + Neo4j
+docker run -d --name neo4j-kg -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/your-password neo4j:5
+
+docker run -d --name neo4j-kg-mcp -p 8765:8765 \
+  -e NEO4J_URI=bolt://host.docker.internal:7687 \
+  -e NEO4J_USER=neo4j \
+  -e NEO4J_PASSWORD=your-password \
+  -e MCP_AUTH_TOKEN=your-secret-token \
+  ghcr.io/happy-momo/neo4j-kg-mcp:latest
+```
+
+Point your platform at `http://<host>:8765/mcp` with header
+`Authorization: Bearer your-secret-token`. A complete neo4j + server stack
+(with volume mounts for ingest documents) is in
+[`examples/docker-compose.yml`](examples/docker-compose.yml).
+
+### 4. WorkBuddy / Dify / n8n (Streamable HTTP)
 
 > **加固建议**：HTTP 模式会向网络暴露 MCP 接口。生产环境务必设置 `MCP_AUTH_TOKEN`
 > 启用 Bearer 鉴权（未设置时 HTTP 不鉴权，仅适合隔离的本机/可信内网）。监听地址默认
@@ -145,6 +172,16 @@ export MCP_INGEST_ROOT=/var/lib/neo4j-kg/ingest
 
 Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 
+### Listed on the MCP Registry
+
+This server is published to the official
+[MCP Registry](https://registry.modelcontextprotocol.io) as
+`io.github.happy-momo/neo4j-kg-mcp` — registry-aware clients can discover and
+install it directly. Metadata lives in [`server.json`](server.json); releases
+(`v*` tags) publish new versions automatically via GitHub Actions (GitHub OIDC,
+no stored credentials). To list it manually: install `mcp-publisher`,
+run `mcp-publisher login github`, then `mcp-publisher publish`.
+
 ---
 
 ## Tools (12)
@@ -152,7 +189,7 @@ Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
 | Tool | Purpose |
 |------|---------|
 | `configure_neo4j` | Set & test the Neo4j connection |
-| `list_schema_templates` | List built-in ontology templates (summaries; full YAML via `get_schema_template`) |
+| `list_schema_templates` | List built-in ontology templates (summaries; full YAML via `get_schema_template`). Ships with 10 domain templates: 人员组织关系 / 产品供应链 / 学术论文引用 / 医疗健康知识 / 电商零售 / 金融投资 / 网络安全威胁情报 / 生物分子通路 / 软件系统架构 / 影视作品 |
 | `get_schema_template` | Fetch a built-in template's full YAML by name |
 | `validate_schema` | Validate ontology YAML; return structured errors for agent iteration |
 | `start_extraction` | Parse the document, chunk it, return chunk 0 + instructions |
@@ -254,10 +291,13 @@ returns them in the response under `disambiguation_candidates`:
 The agent (or user) then adjudicates with the semantic call: `merge_entities` to
 fold the suspect into an existing entity (deterministic single-transaction merge in
 Neo4j — relationships migrated, properties merged non-destructively, source node
-deleted, aliases unified in the job registry), or `confirm_entities` to declare the
+deleted, aliases unified in the job registry, and the source's primary name folded
+into the target's `aliases` node property), or `confirm_entities` to declare the
 suspect genuinely distinct. Per-chunk `known_entities` payloads are relevance-pruned
 (substring hits → similar names → recency fill, capped at 40) instead of returning
-the full registry, keeping the context stable on long documents.
+the full registry, keeping the context stable on long documents. Alias mentions on
+later chunks sync into node properties; canonical reuse never overwrites the node's
+primary name (`coalesce`) — the first mention wins.
 
 **Embedding channel (optional)**: string similarity can't catch cross-language or
 transliterated duplicates (腾讯/Tencent, 谷歌/Google). Optionally attach
@@ -311,6 +351,10 @@ pytest tests/ -v        # unit + simulated end-to-end
 
 Unit tests cover schema validation, triple validation (rejection reasons), injection-safe Cypher,
 job persistence and resume. An end-to-end script exercises the full MCP flow against a real Neo4j.
+
+For module layout and the "why" behind key design decisions, see
+[docs/architecture.md](docs/architecture.md). Runnable MCP client example in
+[examples/](examples/).
 
 ---
 

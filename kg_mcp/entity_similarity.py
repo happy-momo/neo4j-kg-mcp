@@ -44,6 +44,12 @@ def find_candidates(mention: str, registry: Dict[str, Dict], entity_type: str,
     归一化后与 name 或任一 alias 完全相等的条目被排除（那属于精确匹配，
     由 resolve_entity 直接命中，不该出现在候选里）。
 
+    子串别名旁路：mention 与实体名/别名存在真子串包含关系（任一方向）时
+    视为别名型疑似重复，无论包含度高低一律进候选（score=containment）。
+    理由：编辑相似度对短别名 vs 长全称（腾讯 vs 腾讯控股有限公司，
+    containment 0.25）系统性偏低，但这类对恰是最高频的真实别名；
+    误回流可被 Agent confirm_entities 一次性裁决，漏报则静默产生重复节点。
+
     Returns:
         [{"entity_id": ..., "name": ..., "score": ...}] 按分数降序，最多 top_k 条
     """
@@ -59,6 +65,12 @@ def find_candidates(mention: str, registry: Dict[str, Dict], entity_type: str,
         if any(_normalize(n) == normalized for n in names if n):
             continue  # 精确相等 → 不是候选
         best = max((similar(mention, n) for n in names if n), default=0.0)
+        # 子串别名旁路：真包含（任一方向）且非精确相等 → 直接达标
+        if best < threshold and any(
+                n and _normalize(n) and (normalized in _normalize(n)
+                                         or _normalize(n) in normalized)
+                for n in names if n):
+            best = threshold
         if best >= threshold:
             scored.append({
                 "entity_id": entity_id,

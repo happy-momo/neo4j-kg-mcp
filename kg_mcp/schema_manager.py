@@ -471,6 +471,169 @@ relationships:
   - {head: Treatment, relation: usesDrug, tail: Drug}
 """,
     },
+    "电商零售": {
+        "description": "商品、订单、买家、卖家等实体，适合电商交易与用户行为分析",
+        "yaml": """entities:
+  - name: Product
+    properties: [name, category, brand, price, sku]
+  - name: Customer
+    properties: [name, level, region, registered_at]
+  - name: Seller
+    properties: [name, rating, category]
+  - name: Order
+    properties: [order_id, status, total_amount, created_at]
+  - name: Category
+    properties: [name, parent_category]
+  - name: Review
+    properties: [content, rating, created_at]
+  - name: Address
+    properties: [province, city, district, detail]
+
+relationships:
+  - {head: Customer, relation: purchased, tail: Order}
+  - {head: Order, relation: contains, tail: Product}
+  - {head: Order, relation: shippedTo, tail: Address}
+  - {head: Seller, relation: sells, tail: Product}
+  - {head: Product, relation: belongsTo, tail: Category}
+  - {head: Customer, relation: reviewed, tail: Product}
+  - {head: Seller, relation: competesWith, tail: Seller}
+""",
+    },
+    "金融投资": {
+        "description": "公司、股东、投资、金融产品等实体，适合股权穿透与投融资分析",
+        "yaml": """entities:
+  - name: Company
+    properties: [name, industry, registered_capital, founded_date]
+  - name: Person
+    properties: [name, role, nationality]
+  - name: Fund
+    properties: [name, fund_type, scale]
+  - name: FinancialProduct
+    properties: [name, product_type, risk_level, currency]
+  - name: StockEvent
+    properties: [event_type, round, amount, date]
+  - name: Location
+    properties: [name, country, region]
+
+relationships:
+  - {head: Person, relation: holdsSharesIn, tail: Company}
+  - {head: Company, relation: subsidiaryOf, tail: Company}
+  - {head: Person, relation: boardMemberOf, tail: Company}
+  - {head: Fund, relation: investsIn, tail: Company}
+  - {head: Fund, relation: investsInFund, tail: Fund}
+  - {head: Company, relation: capitalInjectionInto, tail: Fund}
+  - {head: StockEvent, relation: involvesCompany, tail: Company}
+  - {head: Company, relation: issues, tail: FinancialProduct}
+  - {head: Company, relation: locatedIn, tail: Location}
+""",
+    },
+    "网络安全威胁情报": {
+        "description": "攻击组织、恶意软件、漏洞、指标(IOC)等实体，适合威胁情报与攻击链分析",
+        "yaml": """entities:
+  - name: ThreatActor
+    properties: [name, aliases, origin_country, motivation]
+  - name: Malware
+    properties: [name, family, platform, first_seen]
+  - name: Vulnerability
+    properties: [cve_id, cvss_score, severity, description]
+  - name: Indicator
+    properties: [value, type, confidence, first_seen]
+  - name: AttackTechnique
+    properties: [technique_id, name, tactic, description]
+  - name: TargetOrganization
+    properties: [name, industry, region]
+  - name: Campaign
+    properties: [name, time_range, description]
+
+relationships:
+  - {head: ThreatActor, relation: uses, tail: Malware}
+  - {head: ThreatActor, relation: exploits, tail: Vulnerability}
+  - {head: ThreatActor, relation: targets, tail: TargetOrganization}
+  - {head: ThreatActor, relation: conducts, tail: Campaign}
+  - {head: Malware, relation: leveragesVuln, tail: Vulnerability}
+  - {head: Malware, relation: communicatesWith, tail: Indicator}
+  - {head: Malware, relation: employs, tail: AttackTechnique}
+  - {head: Campaign, relation: focusesOn, tail: TargetOrganization}
+  - {head: Campaign, relation: deploys, tail: Malware}
+""",
+    },
+    "生物分子通路": {
+        "description": "基因、蛋白质、疾病、药物、通路等实体，适合生物医药文献挖掘",
+        "yaml": """entities:
+  - name: Gene
+    properties: [name, gene_id, chromosome, function]
+  - name: Protein
+    properties: [name, uniprot_id, family]
+  - name: Disease
+    properties: [name, omim_id, category]
+  - name: Drug
+    properties: [name, drugbank_id, approval_status]
+  - name: Pathway
+    properties: [name, pathway_id, organism]
+  - name: BiologicalProcess
+    properties: [name, go_id]
+
+relationships:
+  - {head: Gene, relation: encodes, tail: Protein}
+  - {head: Gene, relation: associatedWith, tail: Disease}
+  - {head: Protein, relation: interactsWith, tail: Protein}
+  - {head: Protein, relation: involvedIn, tail: Pathway}
+  - {head: Pathway, relation: participatesIn, tail: BiologicalProcess}
+  - {head: Drug, relation: targets, tail: Protein}
+  - {head: Drug, relation: treats, tail: Disease}
+""",
+    },
+    "软件系统架构": {
+        "description": "服务、组件、接口、依赖等实体，适合微服务架构治理与调用链分析",
+        "yaml": """entities:
+  - name: Service
+    properties: [name, language, team, repo_url]
+  - name: APIEndpoint
+    properties: [path, method, version]
+  - name: Middleware
+    properties: [name, type, version]
+  - name: DataStore
+    properties: [name, engine, instance]
+  - name: DeploymentEnvironment
+    properties: [name, region, cluster]
+
+relationships:
+  - {head: Service, relation: calls, tail: Service}
+  - {head: Service, relation: exposes, tail: APIEndpoint}
+  - {head: Service, relation: uses, tail: Middleware}
+  - {head: Service, relation: storesIn, tail: DataStore}
+  - {head: Service, relation: deployedTo, tail: DeploymentEnvironment}
+  - {head: Middleware, relation: hostedIn, tail: DeploymentEnvironment}
+  - {head: DataStore, relation: persistedIn, tail: DeploymentEnvironment}
+""",
+    },
+    "影视作品": {
+        "description": "影视作品、人物、公司、奖项等实体，适合影视文娱领域知识图谱",
+        "yaml": """entities:
+  - name: Work
+    properties: [name, release_year, genre, country]
+  - name: Person
+    properties: [name, gender, birth_year, nationality]
+  - name: Company
+    properties: [name, country, founded_year]
+  - name: Award
+    properties: [name, edition, year]
+  - name: Character
+    properties: [name, archetype]
+
+relationships:
+  - {head: Person, relation: directed, tail: Work}
+  - {head: Person, relation: actedIn, tail: Work}
+  - {head: Person, relation: wrote, tail: Work}
+  - {head: Person, relation: produced, tail: Work}
+  - {head: Company, relation: financed, tail: Work}
+  - {head: Company, relation: distributed, tail: Work}
+  - {head: Work, relation: wonAward, tail: Award}
+  - {head: Person, relation: received, tail: Award}
+  - {head: Character, relation: appearsIn, tail: Work}
+  - {head: Person, relation: voiced, tail: Character}
+""",
+    },
 }
 
 

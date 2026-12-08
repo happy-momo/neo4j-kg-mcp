@@ -1,0 +1,19 @@
+entities:
+  - name: Product
+    properties: [name, category, price, sku]
+  - name: Supplier
+    properties: [name, country, rating]
+  - name: Manufacturer
+    properties: [name, location, capacity]
+  - name: Customer
+    properties: [name, type, region]
+  - name: Warehouse
+    properties: [name, location, capacity]
+
+relationships:
+  - {head: Product, relation: suppliedBy, tail: Supplier}
+  - {head: Product, relation: manufacturedBy, tail: Manufacturer}
+  - {head: Customer, relation: purchases, tail: Product}
+  - {head: Supplier, relation: deliversTo, tail: Manufacturer}
+  - {head: Manufacturer, relation: storesAt, tail: Warehouse}
+  - {head: Warehouse, relation: serves, tail: Customer}

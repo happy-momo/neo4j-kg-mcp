@@ -1,5 +1,7 @@
 # neo4j-kg-mcp
 
+<!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
+
 **Neo4j 知识图谱 MCP 服务器 · 面向 AI Agent** —— 零 LLM 配置，把 PDF、Word、Excel 和纯文本直接变成 Neo4j 知识图谱。
 
 <p align="center">
@@ -10,6 +12,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml"><img src="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://pypi.org/project/neo4j-kg-mcp/"><img src="https://img.shields.io/pypi/v/neo4j-kg-mcp?style=flat-square&color=3776AB" alt="PyPI"/></a>
+  <a href="https://ghcr.io/happy-momo/neo4j-kg-mcp"><img src="https://img.shields.io/badge/ghcr.io-happy--momo%2Fneo4j--kg--mcp-2496ED?style=flat-square&logo=docker" alt="GHCR"/></a>
   <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
@@ -40,7 +45,7 @@
 | 🔌 **MCP 原生** | 12 个工具、4 个资源、1 个 prompt；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
 | 🤖 **Agent = 引擎** | 无内置 LLM、无 API Key —— 抽取质量跟随你平台的模型水平 |
 | 📚 **多格式文档** | PDF、DOCX/DOC、XLSX/XLS、TXT —— 单文件、文件夹批量、内联文本三种方式 |
-| 📝 **本体（Schema）管理** | 预设模板 + YAML；`validate_schema` 返回结构化错误清单，Agent 可迭代修正 |
+| 📝 **本体（Schema）管理** | 10 个开箱即用领域模板（人员组织/供应链/学术/医疗/电商/金融/威胁情报/生物/架构/影视）+ 自定义 YAML；`validate_schema` 返回结构化错误清单，Agent 可迭代修正 |
 | 🧱 **约束强制执行** | 写入前按本体校验实体类型、关系类型与端点约束 |
 | 🛡️ **安全设计** | 参数化 Cypher（防注入）、标识符清洗、只读查询白名单 |
 | ⏸️ **断点续传** | 按任务落盘进度；崩溃或重启后恢复 |
@@ -103,7 +108,29 @@ pip install -r requirements.txt
 
 不设 `NEO4J_*` 环境变量也行——直接在对话里调用 `configure_neo4j` 传入凭据。
 
-### 3. WorkBuddy / Dify / n8n（Streamable HTTP）
+### 3. Docker（服务器部署与平台对接推荐）
+
+发布流水线会向 GHCR 推送多架构镜像：
+
+```bash
+# 第一步：启动 Neo4j
+docker run -d --name neo4j-kg -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/your-password neo4j:5
+
+# 第二步：启动 MCP 服务器（HTTP 模式）
+docker run -d --name neo4j-kg-mcp -p 8765:8765 \
+  -e NEO4J_URI=bolt://host.docker.internal:7687 \
+  -e NEO4J_USER=neo4j \
+  -e NEO4J_PASSWORD=your-password \
+  -e MCP_AUTH_TOKEN=your-secret-token \
+  ghcr.io/happy-momo/neo4j-kg-mcp:latest
+```
+
+平台对接地址 `http://<host>:8765/mcp`，请求头 `Authorization: Bearer your-secret-token`。
+完整的 neo4j + server 编排（含文档目录挂载）见
+[`examples/docker-compose.yml`](examples/docker-compose.yml)。
+
+### 4. WorkBuddy / Dify / n8n（Streamable HTTP）
 
 > **安全提示**：HTTP 模式会向网络暴露 MCP 接口。生产环境务必设置 `MCP_AUTH_TOKEN`
 > 启用 Bearer 鉴权（未设置时 HTTP 不鉴权，仅适合隔离的本机/可信内网），并推荐设置
@@ -137,6 +164,15 @@ HTTP 集成均支持自定义请求头）。
 
 任务进度存放于 `.data/jobs/<job_id>/`，删除该目录即重置。
 
+### 已上架 MCP 官方 Registry
+
+本服务器已发布至 MCP 官方
+[Registry](https://registry.modelcontextprotocol.io)（名称
+`io.github.happy-momo/neo4j-kg-mcp`），支持 Registry 的客户端可直接发现并安装。
+元数据在 [`server.json`](server.json)；打 `v*` tag 发布新版本时由 GitHub Actions
+自动推送（GitHub OIDC 认证，无持久凭据）。手动发布：安装 `mcp-publisher`，
+执行 `mcp-publisher login github` 后 `mcp-publisher publish`。
+
 ---
 
 ## 工具清单（12 个）
@@ -144,7 +180,7 @@ HTTP 集成均支持自定义请求头）。
 | 工具 | 作用 |
 |------|------|
 | `configure_neo4j` | 设置并测试 Neo4j 连接 |
-| `list_schema_templates` | 列出内置本体模板摘要（完整 YAML 用 get_schema_template） |
+| `list_schema_templates` | 列出内置本体模板摘要（完整 YAML 用 get_schema_template）。内置 10 个领域模板：人员组织关系、产品供应链、学术论文引用、医疗健康知识、电商零售、金融投资、网络安全威胁情报、生物分子通路、软件系统架构、影视作品 |
 | `get_schema_template` | 按名获取内置模板的完整 YAML |
 | `validate_schema` | 校验本体 YAML，返回结构化错误清单供 Agent 迭代 |
 | `start_extraction` | 解析文档、分块，返回第 0 块 + 抽取指令 |
@@ -211,10 +247,13 @@ mention 与同类型已有实体**相似但不完全相等**（真子串包含�
 ```
 
 Agent（或用户）随后做语义裁决：`merge_entities` 把 suspect 合并进已有实体
-（Neo4j 单事务确定性合并——关系迁移、属性非破坏合并、删除源节点、registry 别名统一），
+（Neo4j 单事务确定性合并——关系迁移、属性非破坏合并、删除源节点、registry 别名统一、
+source 主名收编进 target 的 `aliases` 节点属性），
 或 `confirm_entities` 确认 suspect 确是独立实体。每块回传的 `known_entities` 按
 相关性裁剪（子串命中 → 相似名 → 创建序兜底，上限 40 条）而非全量 registry，
-长文档场景下上下文规模保持稳定。
+长文档场景下上下文规模保持稳定。裁决后的别名随后续写入同步进节点属性；
+canonical 复用命中时节点主名先到先得（`coalesce`），别名 mention 不覆盖首个
+mention 建立的主名。
 
 **Embedding 通道（可选）**：字符串相似度抓不住跨语言/音译重复（腾讯/Tencent、谷歌/Google）。
 提交三元组时可附带 `head_mention_embedding` / `tail_mention_embedding`——向量由宿主 Agent
@@ -265,6 +304,9 @@ pytest tests/ -v        # 单元 + 模拟端到端
 
 测试覆盖：Schema 校验、三元组校验（拒绝原因回流）、防注入 Cypher、任务持久化与续传。
 另有针对真实 Neo4j 的端到端脚本，可走通完整 MCP 流程。
+
+模块划分与关键设计决策的"为什么"见 [docs/architecture.md](docs/architecture.md)；
+可运行的 MCP 客户端示例在 [examples/](examples/)。
 
 ---
 
