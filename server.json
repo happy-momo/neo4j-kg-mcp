@@ -54,24 +54,5 @@
         }
       ]
     }
-  ],
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "http://localhost:8765/mcp",
-      "headers": [
-        {
-          "name": "Authorization",
-          "value": "Bearer {MCP_AUTH_TOKEN}"
-        }
-      ],
-      "variables": {
-        "MCP_AUTH_TOKEN": {
-          "description": "Bearer token matching the server's MCP_AUTH_TOKEN env (leave empty if server runs without auth)",
-          "isRequired": false,
-          "isSecret": true
-        }
-      }
-    }
   ]
 }
