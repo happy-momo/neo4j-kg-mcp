@@ -15,6 +15,7 @@
   <a href="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml"><img src="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://pypi.org/project/neo4j-kg-mcp/"><img src="https://img.shields.io/pypi/v/neo4j-kg-mcp?style=flat-square&color=3776AB" alt="PyPI"/></a>
   <a href="https://ghcr.io/happy-momo/neo4j-kg-mcp"><img src="https://img.shields.io/badge/ghcr.io-happy--momo%2Fneo4j--kg--mcp-2496ED?style=flat-square&logo=docker" alt="GHCR"/></a>
+  <a href="https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp"><img src="https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp/badges/score.svg" alt="Glama MCP score"/></a>
   <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
@@ -172,6 +173,12 @@ HTTP 集成均支持自定义请求头）。
 元数据在 [`server.json`](server.json)；打 `v*` tag 发布新版本时由 GitHub Actions
 自动推送（GitHub OIDC 认证，无持久凭据）。手动发布：安装 `mcp-publisher`，
 执行 `mcp-publisher login github` 后 `mcp-publisher publish`。
+
+### 安装前在线试用
+
+在 [Glama](https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp)
+上浏览本服务器的工具与质量评分，并可用
+[MCP Inspector](https://glama.ai/mcp/inspector) 在线实测——无需安装。
 
 ---
 

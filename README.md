@@ -14,6 +14,7 @@
   <a href="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml"><img src="https://github.com/happy-momo/neo4j-kg-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://pypi.org/project/neo4j-kg-mcp/"><img src="https://img.shields.io/pypi/v/neo4j-kg-mcp?style=flat-square&color=3776AB" alt="PyPI"/></a>
   <a href="https://ghcr.io/happy-momo/neo4j-kg-mcp"><img src="https://img.shields.io/badge/ghcr.io-happy--momo%2Fneo4j--kg--mcp-2496ED?style=flat-square&logo=docker" alt="GHCR"/></a>
+  <a href="https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp"><img src="https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp/badges/score.svg" alt="Glama MCP score"/></a>
   <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
@@ -181,6 +182,12 @@ install it directly. Metadata lives in [`server.json`](server.json); releases
 (`v*` tags) publish new versions automatically via GitHub Actions (GitHub OIDC,
 no stored credentials). To list it manually: install `mcp-publisher`,
 run `mcp-publisher login github`, then `mcp-publisher publish`.
+
+### Try online before installing
+
+Browse this server on [Glama](https://glama.ai/mcp/servers/happy-momo/neo4j-kg-mcp)
+to see its tools and quality score, and test it live with
+[MCP Inspector](https://glama.ai/mcp/inspector) — no installation needed.
 
 ---
 
