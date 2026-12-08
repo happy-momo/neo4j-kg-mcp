@@ -59,7 +59,10 @@ jobs:
 
   mcp-registry:
     # 向 registry.modelcontextprotocol.io 发布服务器元数据（GitHub OIDC 认证）。
-    # 前置：server.json 的 version 必须与 tag 一致且未发布过（版本唯一）。
+    # 前置：server.json 的 version 必须与 tag 一致且未发布过（版本唯一）；
+    # 且 PyPI 包必须已发布——Registry 发布时验证 PyPI 包存在与 mcp-name 标记，
+    # 因此 needs: pypi（此前并行导致竞态：Registry 校验时 PyPI 新版本尚未传播）。
+    needs: pypi
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # OIDC 认证必需
@@ -98,4 +101,13 @@ jobs:
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc
       - name: Publish server to MCP Registry
-        run: ./mcp-publisher publish
+        # PyPI 新版本传播到 Registry 可见的 CDN 可能有分钟级延迟，重试兜底
+        run: |
+          for i in 1 2 3 4 5; do
+            if ./mcp-publisher publish; then
+              exit 0
+            fi
+            echo "第 $i 次发布失败（PyPI 传播延迟最常见），30 秒后重试..."
+            sleep 30
+          done
+          exit 1
