@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+- 分块可配置 overlap 窗口（默认 200 字符，0 关闭），跨块边界事实与指代不再丢失
+- 抽取效果评估基准：golden set + P/R/F1 评估器（CI 管线回归 F1=1.0 + Agent 社区基准模式）
+- 实体消歧 Embedding 通道：submit_triples 支持可选 mention_embedding（宿主 Agent 产向量，
+  服务端零模型依赖做余弦计算），跨语言/音译重复（腾讯/Tencent）自动归一或回流裁决
+- 内置 Schema 模板扩至 10 个领域：新增电商零售、金融投资、网络安全威胁情报、
+  生物分子通路、软件系统架构、影视作品（含守卫测试：所有模板 YAML 必须通过本体校验）
+- MCP Registry 发布配置：server.json 元数据（PyPI + Streamable HTTP 双通道）、
+  README mcp-name 所有权标记、release 流水线 mcp-registry job（GitHub OIDC，v* tag 触发）
+- examples/ 目录：可运行 MCP 客户端示例、docker-compose 编排、10 个模板独立 YAML
+- docs/architecture.md：模块划分与关键设计决策说明
+
+### Fixed
+
 ### Added
 - 分块可配置 overlap 窗口（默认 200 字符，0 关闭），跨块边界事实与指代不再丢失
 - 抽取效果评估基准：golden set + P/R/F1 评估器（CI 管线回归 F1=1.0 + Agent 社区基准模式）
@@ -38,5 +54,6 @@
 - 参数化 Cypher 生成、只读查询白名单（Neo4j 5 兼容 CALL/SHOW 语法）
 - GitHub Actions CI（ruff + pytest 矩阵 + 真实 Neo4j e2e）与发布流水线（GHCR/PyPI/Release）
 
-[Unreleased]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/happy-momo/neo4j-kg-mcp/releases/tag/v0.1.0
