@@ -1,0 +1,21 @@
+entities:
+  - name: Person
+    properties: [name, age, gender, position, email]
+  - name: Organization
+    properties: [name, industry, location, founded]
+  - name: Department
+    properties: [name, function]
+  - name: Location
+    properties: [name, country, city]
+  - name: Project
+    properties: [name, status, start_date, end_date]
+
+relationships:
+  - {head: Person, relation: worksAt, tail: Organization}
+  - {head: Person, relation: belongsTo, tail: Department}
+  - {head: Person, relation: livesIn, tail: Location}
+  - {head: Person, relation: manages, tail: Person}
+  - {head: Person, relation: worksOn, tail: Project}
+  - {head: Department, relation: partOf, tail: Organization}
+  - {head: Organization, relation: locatedIn, tail: Location}
+  - {head: Organization, relation: partnersWith, tail: Organization}

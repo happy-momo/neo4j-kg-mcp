@@ -1,0 +1,18 @@
+entities:
+  - name: Disease
+    properties: [name, icd_code, category, severity]
+  - name: Symptom
+    properties: [name, severity, duration]
+  - name: Drug
+    properties: [name, generic_name, dosage_form]
+  - name: Treatment
+    properties: [name, type, duration]
+  - name: Organ
+    properties: [name, system, function]
+
+relationships:
+  - {head: Disease, relation: hasSymptom, tail: Symptom}
+  - {head: Disease, relation: treatedBy, tail: Treatment}
+  - {head: Drug, relation: treats, tail: Disease}
+  - {head: Disease, relation: affects, tail: Organ}
+  - {head: Treatment, relation: usesDrug, tail: Drug}

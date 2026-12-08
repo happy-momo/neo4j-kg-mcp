@@ -1,0 +1,48 @@
+# neo4j-kg-mcp 一键启动编排：Neo4j 5 + MCP 服务器（HTTP 模式）
+#
+# 用法：
+#   export NEO4J_PASSWORD=your-password
+#   export MCP_AUTH_TOKEN=your-secret-token
+#   docker compose up -d
+#
+# 平台对接地址：http://localhost:8765/mcp
+# 请求头：Authorization: Bearer $MCP_AUTH_TOKEN
+#
+# 把要抽取的文档放进 ./ingest/（相对本文件），服务器即可通过
+# start_extraction 读取（路径沙箱 MCP_INGEST_ROOT 已指向该目录）。
+services:
+  neo4j:
+    image: neo4j:5
+    container_name: kg-neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}
+    ports:
+      - "7474:7474"   # Neo4j Browser
+      - "7687:7687"   # Bolt
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  kg-mcp:
+    image: ghcr.io/happy-momo/neo4j-kg-mcp:latest
+    container_name: kg-mcp
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
+      MCP_INGEST_ROOT: /data/ingest
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./ingest:/data/ingest:ro   # 待抽取文档目录（只读挂载）
+
+volumes:
+  neo4j_data:

@@ -1,0 +1,20 @@
+entities:
+  - name: Service
+    properties: [name, language, team, repo_url]
+  - name: APIEndpoint
+    properties: [path, method, version]
+  - name: Middleware
+    properties: [name, type, version]
+  - name: DataStore
+    properties: [name, engine, instance]
+  - name: DeploymentEnvironment
+    properties: [name, region, cluster]
+
+relationships:
+  - {head: Service, relation: calls, tail: Service}
+  - {head: Service, relation: exposes, tail: APIEndpoint}
+  - {head: Service, relation: uses, tail: Middleware}
+  - {head: Service, relation: storesIn, tail: DataStore}
+  - {head: Service, relation: deployedTo, tail: DeploymentEnvironment}
+  - {head: Middleware, relation: hostedIn, tail: DeploymentEnvironment}
+  - {head: DataStore, relation: persistedIn, tail: DeploymentEnvironment}

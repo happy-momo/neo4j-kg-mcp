@@ -1,0 +1,23 @@
+entities:
+  - name: Work
+    properties: [name, release_year, genre, country]
+  - name: Person
+    properties: [name, gender, birth_year, nationality]
+  - name: Company
+    properties: [name, country, founded_year]
+  - name: Award
+    properties: [name, edition, year]
+  - name: Character
+    properties: [name, archetype]
+
+relationships:
+  - {head: Person, relation: directed, tail: Work}
+  - {head: Person, relation: actedIn, tail: Work}
+  - {head: Person, relation: wrote, tail: Work}
+  - {head: Person, relation: produced, tail: Work}
+  - {head: Company, relation: financed, tail: Work}
+  - {head: Company, relation: distributed, tail: Work}
+  - {head: Work, relation: wonAward, tail: Award}
+  - {head: Person, relation: received, tail: Award}
+  - {head: Character, relation: appearsIn, tail: Work}
+  - {head: Person, relation: voiced, tail: Character}

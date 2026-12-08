@@ -1,0 +1,24 @@
+entities:
+  - name: Product
+    properties: [name, category, brand, price, sku]
+  - name: Customer
+    properties: [name, level, region, registered_at]
+  - name: Seller
+    properties: [name, rating, category]
+  - name: Order
+    properties: [order_id, status, total_amount, created_at]
+  - name: Category
+    properties: [name, parent_category]
+  - name: Review
+    properties: [content, rating, created_at]
+  - name: Address
+    properties: [province, city, district, detail]
+
+relationships:
+  - {head: Customer, relation: purchased, tail: Order}
+  - {head: Order, relation: contains, tail: Product}
+  - {head: Order, relation: shippedTo, tail: Address}
+  - {head: Seller, relation: sells, tail: Product}
+  - {head: Product, relation: belongsTo, tail: Category}
+  - {head: Customer, relation: reviewed, tail: Product}
+  - {head: Seller, relation: competesWith, tail: Seller}

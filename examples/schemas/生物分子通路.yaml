@@ -1,0 +1,22 @@
+entities:
+  - name: Gene
+    properties: [name, gene_id, chromosome, function]
+  - name: Protein
+    properties: [name, uniprot_id, family]
+  - name: Disease
+    properties: [name, omim_id, category]
+  - name: Drug
+    properties: [name, drugbank_id, approval_status]
+  - name: Pathway
+    properties: [name, pathway_id, organism]
+  - name: BiologicalProcess
+    properties: [name, go_id]
+
+relationships:
+  - {head: Gene, relation: encodes, tail: Protein}
+  - {head: Gene, relation: associatedWith, tail: Disease}
+  - {head: Protein, relation: interactsWith, tail: Protein}
+  - {head: Protein, relation: involvedIn, tail: Pathway}
+  - {head: Pathway, relation: participatesIn, tail: BiologicalProcess}
+  - {head: Drug, relation: targets, tail: Protein}
+  - {head: Drug, relation: treats, tail: Disease}
