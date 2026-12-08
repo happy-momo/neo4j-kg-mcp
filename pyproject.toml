@@ -3,6 +3,7 @@ name = "neo4j-kg-mcp"
 description = "Zero-LLM-config Neo4j MCP server: Agent-driven knowledge graph extraction into Neo4j. No API keys — your agent is the engine."
 dynamic = ["version"]
 requires-python = ">=3.10"
+readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "happy-momo"}]
 keywords = ["mcp", "neo4j", "knowledge-graph", "agent", "llm-tools"]

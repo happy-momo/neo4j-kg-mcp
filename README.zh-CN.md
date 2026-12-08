@@ -1,5 +1,7 @@
 # neo4j-kg-mcp
 
+<!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
+
 **Neo4j 知识图谱 MCP 服务器 · 面向 AI Agent** —— 零 LLM 配置，把 PDF、Word、Excel 和纯文本直接变成 Neo4j 知识图谱。
 
 <p align="center">
@@ -161,6 +163,15 @@ HTTP 集成均支持自定义请求头）。
 | `MCP_INGEST_ROOT` | — | 设置后 path/folder 文档读取被限制在该根目录之下（路径沙箱） |
 
 任务进度存放于 `.data/jobs/<job_id>/`，删除该目录即重置。
+
+### 已上架 MCP 官方 Registry
+
+本服务器已发布至 MCP 官方
+[Registry](https://registry.modelcontextprotocol.io)（名称
+`io.github.happy-momo/neo4j-kg-mcp`），支持 Registry 的客户端可直接发现并安装。
+元数据在 [`server.json`](server.json)；打 `v*` tag 发布新版本时由 GitHub Actions
+自动推送（GitHub OIDC 认证，无持久凭据）。手动发布：安装 `mcp-publisher`，
+执行 `mcp-publisher login github` 后 `mcp-publisher publish`。
 
 ---
 

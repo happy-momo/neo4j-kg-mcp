@@ -1,5 +1,7 @@
 # neo4j-kg-mcp
 
+<!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
+
 **Neo4j Knowledge Graph MCP Server for AI Agents** — zero-LLM-config tool server that turns PDFs, Word, Excel and plain text into a Neo4j knowledge graph.
 
 <p align="center">
@@ -169,6 +171,16 @@ export MCP_INGEST_ROOT=/var/lib/neo4j-kg/ingest
 | `MCP_INGEST_ROOT` | — | If set, `start_extraction` path/folder inputs are restricted to files under this root (path sandbox) |
 
 Job progress lives in `.data/jobs/<job_id>/`; delete the folder to reset.
+
+### Listed on the MCP Registry
+
+This server is published to the official
+[MCP Registry](https://registry.modelcontextprotocol.io) as
+`io.github.happy-momo/neo4j-kg-mcp` — registry-aware clients can discover and
+install it directly. Metadata lives in [`server.json`](server.json); releases
+(`v*` tags) publish new versions automatically via GitHub Actions (GitHub OIDC,
+no stored credentials). To list it manually: install `mcp-publisher`,
+run `mcp-publisher login github`, then `mcp-publisher publish`.
 
 ---
 
