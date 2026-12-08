@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Fixed
+- server.json 移除 localhost remote 条目：MCP Registry 校验拒绝非公开 URL
+  （invalid-remote-url），PyPI stdio 包为唯一分发通道
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
@@ -54,6 +60,7 @@
 - 参数化 Cypher 生成、只读查询白名单（Neo4j 5 兼容 CALL/SHOW 语法）
 - GitHub Actions CI（ruff + pytest 矩阵 + 真实 Neo4j e2e）与发布流水线（GHCR/PyPI/Release）
 
-[Unreleased]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/happy-momo/neo4j-kg-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/happy-momo/neo4j-kg-mcp/releases/tag/v0.1.0
