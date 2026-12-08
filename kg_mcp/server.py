@@ -463,6 +463,12 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
             )
             triple["head_canonical_id"] = head["entity_id"]
             triple["tail_canonical_id"] = tail["entity_id"]
+            # registry 累积的别名随写入进节点属性（alias mention 不再只活在 job.json）
+            # 仅同步主名之外的别名；无别名历史则不带子句（避免每个三元组冗余 SET）
+            head_name = head.get("name", "")
+            tail_name = tail.get("name", "")
+            triple["head_aliases"] = [a for a in head.get("aliases", []) if a != head_name]
+            triple["tail_aliases"] = [a for a in tail.get("aliases", []) if a != tail_name]
             triple["job_id"] = job.job_id
             triple["document_id"] = job.document_id
             triple["chunk_index"] = chunk_index
@@ -619,6 +625,11 @@ def resubmit_triples(job_id: str, triples: list) -> str:
             )
             triple["head_canonical_id"] = head["entity_id"]
             triple["tail_canonical_id"] = tail["entity_id"]
+            # 仅同步主名之外的别名；无别名历史则不带子句（避免每个三元组冗余 SET）
+            head_name = head.get("name", "")
+            tail_name = tail.get("name", "")
+            triple["head_aliases"] = [a for a in head.get("aliases", []) if a != head_name]
+            triple["tail_aliases"] = [a for a in tail.get("aliases", []) if a != tail_name]
             triple["job_id"] = job.job_id
             triple["document_id"] = job.document_id
             resolved_triples.append(triple)

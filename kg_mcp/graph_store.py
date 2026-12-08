@@ -343,13 +343,24 @@ class GraphStore:
                         moved += counters.relationships_created
 
                     # 2) 属性非破坏合并（target 缺失的键才写）+ 删 source
+                    #    source.name 不进 missing（不覆盖 target 主名），收编进 aliases
                     missing = {k: v for k, v in src_props.items() if k not in tgt_props}
+                    merge_aliases = []
+                    src_name = src_props.get("name")
+                    if src_name:
+                        missing.pop("name", None)
+                        existing = list(tgt_props.get("aliases") or [])
+                        if src_name not in existing and src_name != tgt_props.get("name"):
+                            merge_aliases = [src_name]
                     result = tx.run(
                         "MATCH (s {entity_id: $sid}), (t {entity_id: $tid}) "
                         "SET t += $missing "
+                        "SET t.aliases = coalesce(t.aliases, []) + "
+                        "[a IN $merge_aliases WHERE NOT a IN coalesce(t.aliases, [])] "
                         "DETACH DELETE s",
                         sid=source_id, tid=target_id,
                         missing=missing,
+                        merge_aliases=merge_aliases,
                     )
                     summary = result.consume()
                     if summary.counters:
