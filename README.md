@@ -43,7 +43,7 @@ It is the missing **graph construction** block for the MCP ecosystem:
 
 | Feature | Description |
 |---------|-------------|
-| 🔌 **MCP native** | 12 tools, 4 resources, 1 prompt; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
+| 🔌 **MCP native** | 16 tools, 4 resources, 1 prompt; works over stdio (Claude Code, Cursor) or Streamable HTTP (WorkBuddy, Dify, n8n, custom agents) |
 | 🤖 **Agent = engine** | No embedded LLM, no API keys — extraction quality follows your platform's model |
 | 📚 **Multi-format documents** | PDF, DOCX/DOC, XLSX/XLS, TXT — single file, folder batch, or inline text |
 | 📝 **Ontology (Schema) management** | 10 ready-to-use domain templates (org/HR, supply chain, academic, healthcare, e-commerce, finance, threat intel, bio-molecular, software architecture, film & TV) + custom YAML; `validate_schema` returns structured errors the agent can fix iteratively |
@@ -191,7 +191,7 @@ to see its tools and quality score, and test it live with
 
 ---
 
-## Tools (12)
+## Tools (16)
 
 | Tool | Purpose |
 |------|---------|
@@ -201,12 +201,16 @@ to see its tools and quality score, and test it live with
 | `validate_schema` | Validate ontology YAML; return structured errors for agent iteration |
 | `start_extraction` | Parse the document, chunk it, return chunk 0 + instructions |
 | `submit_triples` | Validate & write a chunk's triples; return the next chunk + disambiguation candidates |
+| `submit_triples_batch` | Submit up to 10 chunks in one round-trip; per-submission failure isolation, single job lock |
 | `resubmit_triples` | Re-submit rejected/fixed triples; revalidates & writes without moving chunk progress |
 | `confirm_entities` | Adjudicate a suspect entity as genuinely distinct (stops it from resurfacing) |
 | `merge_entities` | Adjudicate a suspect as a duplicate: deterministically merge source into target |
-| `get_job_status` | Query job progress |
+| `get_job_status` | Query job progress (incl. pending disambiguation count) |
+| `list_jobs` | List all jobs (recover a lost job_id, browse history) |
+| `delete_job` | Delete a job's progress files (graph data untouched; disabled under HTTP auth) |
 | `resume_extraction` | Resume a job from its first unfinished chunk |
-| `query_graph` | Read-only Cypher query (whitelist: MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* system calls, LIMIT clamped) |
+| `query_graph` | Read-only Cypher query (whitelist: MATCH/OPTIONAL/WITH/RETURN/UNWIND/SHOW + db.* system calls, LIMIT clamped) |
+| `get_graph_stats` | Graph statistics by label/relationship type — no Cypher needed |
 
 ### MCP Resources & Prompts
 

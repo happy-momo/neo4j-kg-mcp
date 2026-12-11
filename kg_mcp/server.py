@@ -1,19 +1,23 @@
 """
 Neo4j-Graph-MCP Server 入口
 
-12 个 tools，全部为 Agent 显式调用的显式接口：
-- configure_neo4j       连接配置（env 已配置时可选）
+16 个 tools，全部为 Agent 显式调用的显式接口：
+- configure_neo4j       连接配置（env 已配置时可选；HTTP 暴露模式下禁用）
 - list_schema_templates 内置 Schema 模板摘要（全文用 get_schema_template）
 - get_schema_template   按名获取内置模板完整 YAML
 - validate_schema       Schema 校验（错误清单回流供 Agent 迭代）
 - start_extraction      开始抽取：解析分块，返回第一块 + 抽取指令
 - submit_triples        提交三元组：校验（拒绝原因回流）→ 写入 → 返回下一块
+- submit_triples_batch  批量提交多块：一次往返处理最多 10 块，单条失败隔离
 - resubmit_triples      重提被拒/修正后的三元组：重新校验写入，不移动块进度
-- get_job_status        任务进度
+- get_job_status        任务进度（含未裁决消歧数）
+- list_jobs             全部任务摘要（找回 job_id）
+- delete_job            删除任务进度（HTTP 暴露模式下禁用；不删图数据）
 - resume_extraction     断点续传
 - confirm_entities      消歧裁决：确认 suspect_duplicate 实体"确是不同实体"
 - merge_entities        消歧裁决：把 source 实体确定性合并进 target 实体
-- query_graph           只读 Cypher 查询（白名单）
+- query_graph           只读 Cypher 查询（白名单，CALL db.* 只读系统调用放行）
+- get_graph_stats       图谱统计（节点/关系按类型计数）
 
 启动方式：
     python -m kg_mcp.server              # stdio（Claude Code / Cursor）
@@ -26,6 +30,7 @@ import logging
 import re
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -143,9 +148,19 @@ def _resolve_schema(schema) -> tuple:
         return None, "schema 必须是 YAML 字符串或 {\"template\": ...}"
 
     try:
-        return parse_and_validate_schema(schema_yaml), None
+        return _parse_schema_cached(schema_yaml), None
     except SchemaValidationError as e:
         return None, "Schema 校验失败:\n" + "\n".join(f"- {err}" for err in e.errors)
+
+
+@lru_cache(maxsize=64)
+def _parse_schema_cached(schema_yaml: str):
+    """schema 解析缓存：job 生命周期内 schema_yaml 不可变，同一 yaml 反复解析是纯浪费。
+
+    key 为 yaml 全文；Schema 对象按约定视为只读（调用方不得修改）。
+    缓存失败结果不保留——SchemaValidationError 直接抛出，lru_cache 不缓存异常。
+    """
+    return parse_and_validate_schema(schema_yaml)
 
 
 def _build_extraction_instructions(schema) -> str:
@@ -231,7 +246,12 @@ def _prune_known_entities(chunk_text: str, registry: dict,
 
 
 def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
-    """组装返回给 Agent 的下一块信息；已完成返回 None"""
+    """组装返回给 Agent 的下一块信息；已完成返回 None。
+
+    instructions 差异化：块 0 携带完整指令（含 Schema 约束全文）；后续块只带
+    reminder——约束全文随块数线性重复是纯 token 浪费，Agent 在同一会话内
+    已持有首块指令。
+    """
     if chunk_index is None or chunk_index >= job.total_chunks:
         return None
     chunk_context = ""
@@ -239,18 +259,27 @@ def _next_chunk_payload(job, chunk_index: Optional[int]) -> dict:
         previous = job.chunk_texts[chunk_index - 1]
         chunk_context = previous[-300:] if len(previous) > 300 else previous
     chunk_text = job.chunk_texts[chunk_index]
-    return {
+    payload = {
         "chunk_index": chunk_index,
         "chunk_text": chunk_text,
         "chunk_context": chunk_context,
         "known_entities": _prune_known_entities(chunk_text, job.entity_registry),
-        "instructions": _build_extraction_instructions_from_schema_yaml(job.schema_yaml),
     }
+    if chunk_index == 0:
+        payload["instructions"] = _build_extraction_instructions_from_schema_yaml(
+            job.schema_yaml)
+    else:
+        payload["instructions_unchanged"] = True
+        payload["instructions_reminder"] = (
+            "Schema 约束与首块 instructions 相同：只使用 Schema 定义的实体类型/关系/"
+            "属性名，遵守关系端点约束，禁止推测；本块无内容返回 []。"
+        )
+    return payload
 
 
 def _build_extraction_instructions_from_schema_yaml(schema_yaml: str) -> str:
     try:
-        schema = parse_and_validate_schema(schema_yaml)
+        schema = _parse_schema_cached(schema_yaml)
         return _build_extraction_instructions(schema)
     except SchemaValidationError:
         return "（Schema 已变更，请重新调用 validate_schema 确认）"
@@ -417,168 +446,264 @@ def submit_triples(job_id: str, chunk_index: int, triples: list) -> str:
         return "triples 必须是数组（本块无内容时传 []）"
 
     # 任务级文件锁：HTTP 模式下多客户端并发提交同一 job 时互斥，
-    # 防止 job.json 读-改-写互相覆盖；入锁后重新加载最新状态
+    # 防止分片文件读-改-写互相覆盖；入锁后重新加载最新状态
     with extraction_store.job_lock(job_id):
         job = extraction_store.load_job(job_id)
         if job is None:
             return f"任务不存在: {job_id}"
 
-        if chunk_index in job.completed:
-            # 幂等：重复提交直接推进
-            nxt = job.pending_chunks()
-            payload = _next_chunk_payload(job, nxt[0]) if nxt else None
-            return json.dumps({
-                "note": f"块 {chunk_index} 已提交过（MERGE 幂等，未重复录入）",
-                "chunks_remaining": len(nxt),
-                **({"next_chunk": payload} if payload else {"state": "finished"}),
-            }, ensure_ascii=False)
+        result = _submit_one(job, chunk_index, triples)
+        return json.dumps(result, ensure_ascii=False)
 
-        if not (0 <= chunk_index < job.total_chunks):
-            return f"chunk_index 越界: 0 <= {chunk_index} < {job.total_chunks}"
 
-        # 校验三元组
-        schema_obj = parse_and_validate_schema(job.schema_yaml)
-        validation = validate_triples(triples, schema_obj)
+def _submit_one(job, chunk_index: int, triples) -> dict:
+    """单块提交的核心处理（调用方须已持有 job_lock 并传入最新 job 状态）。
 
-        chunk_text = job.chunk_texts[chunk_index]
-        evidence_items = []
-        semantic_pending = []
-        semantic_rejected = []
-        resolved_triples = []
+    返回结构化 dict（不是 JSON 字符串）——submit_triples 与 submit_triples_batch
+    共用本函数；批工具在外层对每条 submission 隔离异常。
+    """
+    if chunk_index in job.completed:
+        # 幂等：重复提交直接推进
+        nxt = job.pending_chunks()
+        payload = _next_chunk_payload(job, nxt[0]) if nxt else None
+        return {
+            "chunk_index": chunk_index,
+            "note": f"块 {chunk_index} 已提交过（MERGE 幂等，未重复录入）",
+            "chunks_remaining": len(nxt),
+            **({"next_chunk": payload} if payload else {"state": "finished"}),
+        }
 
-        for triple in validation.accepted:
-            head = extraction_store.resolve_entity(
-                job,
-                triple["head_type"],
-                triple["head"],
-                triple.get("head_canonical_id"),
-                mention_embedding=triple.pop("head_mention_embedding", None),
+    if not (0 <= chunk_index < job.total_chunks):
+        return {"chunk_index": chunk_index, "error": f"chunk_index 越界: 0 <= {chunk_index} < {job.total_chunks}"}
+
+    if not isinstance(triples, list):
+        return {"chunk_index": chunk_index, "error": "triples 必须是数组（本块无内容时传 []）"}
+
+    # 校验三元组
+    schema_obj = _parse_schema_cached(job.schema_yaml)
+    validation = validate_triples(triples, schema_obj)
+
+    chunk_text = job.chunk_texts[chunk_index]
+    evidence_items = []
+    unverified_count = 0
+    semantic_rejected = []
+    resolved_triples = []
+
+    for triple in validation.accepted:
+        embedding_model = triple.pop("embedding_model", None)
+        head = extraction_store.resolve_entity(
+            job,
+            triple["head_type"],
+            triple["head"],
+            triple.get("head_canonical_id"),
+            mention_embedding=triple.pop("head_mention_embedding", None),
+            model_tag=embedding_model,
+        )
+        tail = extraction_store.resolve_entity(
+            job,
+            triple["tail_type"],
+            triple["tail"],
+            triple.get("tail_canonical_id"),
+            mention_embedding=triple.pop("tail_mention_embedding", None),
+            model_tag=embedding_model,
+        )
+        triple["head_canonical_id"] = head["entity_id"]
+        triple["tail_canonical_id"] = tail["entity_id"]
+        # registry 累积的别名随写入进节点属性（alias mention 不再只活在 job.json）
+        # 仅同步主名之外的别名；无别名历史则不带子句（避免每个三元组冗余 SET）
+        head_name = head.get("name", "")
+        tail_name = tail.get("name", "")
+        triple["head_aliases"] = [a for a in head.get("aliases", []) if a != head_name]
+        triple["tail_aliases"] = [a for a in tail.get("aliases", []) if a != tail_name]
+        triple["job_id"] = job.job_id
+        triple["document_id"] = job.document_id
+        triple["chunk_index"] = chunk_index
+
+        evidence_quote = triple.pop("evidence_quote", None)
+        evidence_start = triple.pop("evidence_start", None)
+        evidence_end = triple.pop("evidence_end", None)
+        confidence = triple.pop("confidence", None)
+        statement_type = triple.pop("statement_type", None)
+
+        if evidence_quote:
+            quote_position = chunk_text.find(str(evidence_quote))
+            if quote_position < 0:
+                semantic_rejected.append({
+                    "triple": triple,
+                    "reason": "证据原文不属于当前 chunk",
+                })
+                continue
+            if evidence_start is None:
+                evidence_start = quote_position
+            if evidence_end is None:
+                evidence_end = evidence_start + len(str(evidence_quote))
+        else:
+            # 无证据三元组照样入库，但打置信度分层标记（unverified 落库可查询）
+            unverified_count += 1
+
+        if evidence_quote:
+            triple["evidence_quote"] = evidence_quote
+            triple["evidence_start"] = evidence_start
+            triple["evidence_end"] = evidence_end
+            triple["confidence"] = confidence if confidence is not None else 1.0
+            triple["statement_type"] = statement_type or "explicit"
+            evidence_id = hashlib.sha256(
+                f"{job.document_id}:{chunk_index}:{evidence_quote}".encode("utf-8")
+            ).hexdigest()[:16]
+            evidence_items.append({
+                "evidence_id": evidence_id,
+                "job_id": job.job_id,
+                "document_id": job.document_id,
+                "chunk_index": chunk_index,
+                "quote": evidence_quote,
+                "start": evidence_start,
+                "end": evidence_end,
+                "confidence": triple["confidence"],
+                "statement_type": triple["statement_type"],
+            })
+        else:
+            triple["confidence"] = confidence if confidence is not None else 0.0
+            triple["statement_type"] = "unverified"
+
+        resolved_triples.append(triple)
+
+    # 跨块规范化去重：同一规范实体、关系、属性只写入一次。
+    new_triples = []
+    for triple in resolved_triples:
+        key = extraction_store.triple_key(triple)
+        if key not in job.triple_registry:
+            new_triples.append(triple)
+
+    recorded_duplicate_count = sum(
+        1 for triple in resolved_triples
+        if extraction_store.triple_key(triple) in job.triple_registry
+    )
+    # 写入 Neo4j（单块事务批）
+    write_errors = []
+    if new_triples:
+        for batch in generate_batch_queries(new_triples, batch_size=50):
+            ok_count, errs = graph_store.write_triples(batch)
+            write_errors.extend(errs)
+
+    new_count = 0
+    if not write_errors:
+        new_count = extraction_store.record_submission(
+            job,
+            chunk_index,
+            resolved_triples,
+            validation.duplicate_count,
+            len(validation.rejected) + len(semantic_rejected),
+            evidence_items,
+        )
+
+    # 记录进度
+    extraction_store.mark_chunk_done(
+        job, chunk_index, new_count, len(validation.rejected) + len(semantic_rejected)
+    )
+
+    # 组装响应
+    response = {
+        "chunk_index": chunk_index,
+        "accepted": len(resolved_triples),
+        "duplicate_count": validation.duplicate_count + recorded_duplicate_count,
+        "new_triples": new_count,
+        "unverified_count": unverified_count,
+        "semantic_rejected": semantic_rejected,
+        "rejected": [
+            {"triple": r.triple, "reason": r.reason} for r in validation.rejected
+        ] + [
+            item for item in semantic_rejected
+        ],
+        "write_errors": write_errors,
+        "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
+    }
+    nxt = job.pending_chunks()
+    response["chunks_remaining"] = len(nxt)
+    if nxt:
+        response["next_chunk"] = _next_chunk_payload(job, nxt[0])
+        response["next_step"] = (
+            "根据 rejected 中的 reason 修正三元组可随下一块重新提交；"
+            f"抽取 next_chunk 后调用 submit_triples(job_id, {nxt[0]}, triples)"
+            "；多块可一次调用 submit_triples_batch 减少往返"
+        )
+        if unverified_count:
+            response["next_step"] += (
+                f"；本块 {unverified_count} 条未带证据，已按 statement_type=unverified 入库，"
+                "可后续用 resubmit_triples 补 evidence_quote 提升为 explicit"
             )
-            tail = extraction_store.resolve_entity(
-                job,
-                triple["tail_type"],
-                triple["tail"],
-                triple.get("tail_canonical_id"),
-                mention_embedding=triple.pop("tail_mention_embedding", None),
-            )
-            triple["head_canonical_id"] = head["entity_id"]
-            triple["tail_canonical_id"] = tail["entity_id"]
-            # registry 累积的别名随写入进节点属性（alias mention 不再只活在 job.json）
-            # 仅同步主名之外的别名；无别名历史则不带子句（避免每个三元组冗余 SET）
-            head_name = head.get("name", "")
-            tail_name = tail.get("name", "")
-            triple["head_aliases"] = [a for a in head.get("aliases", []) if a != head_name]
-            triple["tail_aliases"] = [a for a in tail.get("aliases", []) if a != tail_name]
-            triple["job_id"] = job.job_id
-            triple["document_id"] = job.document_id
-            triple["chunk_index"] = chunk_index
+    else:
+        response["state"] = "finished"
+        response["summary"] = job.summary()
 
-            evidence_quote = triple.pop("evidence_quote", None)
-            evidence_start = triple.pop("evidence_start", None)
-            evidence_end = triple.pop("evidence_end", None)
-            confidence = triple.pop("confidence", None)
-            statement_type = triple.pop("statement_type", None)
+    return response
 
-            if evidence_quote:
-                quote_position = chunk_text.find(str(evidence_quote))
-                if quote_position < 0:
-                    semantic_rejected.append({
-                        "triple": triple,
-                        "reason": "证据原文不属于当前 chunk",
-                    })
-                    continue
-                if evidence_start is None:
-                    evidence_start = quote_position
-                if evidence_end is None:
-                    evidence_end = evidence_start + len(str(evidence_quote))
-            else:
-                semantic_pending.append(triple)
 
-            if evidence_quote:
-                triple["evidence_quote"] = evidence_quote
-                triple["evidence_start"] = evidence_start
-                triple["evidence_end"] = evidence_end
-                triple["confidence"] = confidence if confidence is not None else 1.0
-                triple["statement_type"] = statement_type or "explicit"
-                evidence_id = hashlib.sha256(
-                    f"{job.document_id}:{chunk_index}:{evidence_quote}".encode("utf-8")
-                ).hexdigest()[:16]
-                evidence_items.append({
-                    "evidence_id": evidence_id,
-                    "job_id": job.job_id,
-                    "document_id": job.document_id,
+@mcp.tool()
+def submit_triples_batch(job_id: str, submissions: list) -> str:
+    """批量提交多个块的三元组：一次往返处理多块，减少大文档的对话轮次。
+
+    每条 submission 复用 submit_triples 的单块语义（校验→实体解析→去重→写入→推进），
+    顺序处理（前块的实体注册结果对后块的 known_entities/消歧可见）；
+    单条失败被隔离（error 记入该条 result，不影响后续条目）。
+    整个批次在同一个任务锁内完成。
+
+    Args:
+        job_id: start_extraction 返回的任务 ID
+        submissions: 提交数组，每条 {"chunk_index": int, "triples": [...]}，
+                     一次最多 10 条；triples 字段同 submit_triples
+    """
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+
+    if not isinstance(submissions, list) or not submissions:
+        return "submissions 必须是非空数组，每条 {\"chunk_index\": int, \"triples\": [...]}"
+
+    MAX_BATCH = 10
+    if len(submissions) > MAX_BATCH:
+        return f"一次最多提交 {MAX_BATCH} 条 submission（当前 {len(submissions)}）；请分批调用"
+
+    for i, sub in enumerate(submissions):
+        if not isinstance(sub, dict) or "chunk_index" not in sub or "triples" not in sub:
+            return f"submissions[{i}] 必须是 {{\"chunk_index\": int, \"triples\": [...]}}"
+
+    results = []
+    with extraction_store.job_lock(job_id):
+        job = extraction_store.load_job(job_id)
+        if job is None:
+            return f"任务不存在: {job_id}"
+
+        for sub in submissions:
+            chunk_index = sub["chunk_index"]
+            triples = sub["triples"]
+            try:
+                results.append(_submit_one(job, chunk_index, triples))
+            except Exception as e:
+                # 单条失败隔离：记录后继续处理后续 submission
+                results.append({
                     "chunk_index": chunk_index,
-                    "quote": evidence_quote,
-                    "start": evidence_start,
-                    "end": evidence_end,
-                    "confidence": triple["confidence"],
-                    "statement_type": triple["statement_type"],
+                    "error": f"处理异常: {e}",
                 })
 
-            resolved_triples.append(triple)
-
-        # 跨块规范化去重：同一规范实体、关系、属性只写入一次。
-        new_triples = []
-        for triple in resolved_triples:
-            key = extraction_store.triple_key(triple)
-            if key not in job.triple_registry:
-                new_triples.append(triple)
-
-        recorded_duplicate_count = sum(
-            1 for triple in resolved_triples
-            if extraction_store.triple_key(triple) in job.triple_registry
+    # 批后统一给出推进位置
+    nxt = job.pending_chunks()
+    response = {
+        "results": results,
+        "chunks_remaining": len(nxt),
+    }
+    if nxt:
+        response["next_chunk"] = _next_chunk_payload(job, nxt[0])
+        response["next_step"] = (
+            f"继续抽取后调用 submit_triples(job_id, {nxt[0]}, triples)"
+            "，或继续用 submit_triples_batch 批量提交"
         )
-        # 写入 Neo4j（单块事务批）
-        write_errors = []
-        if new_triples:
-            for batch in generate_batch_queries(new_triples, batch_size=50):
-                ok_count, errs = graph_store.write_triples(batch)
-                write_errors.extend(errs)
+    else:
+        response["state"] = "finished"
+        response["summary"] = job.summary()
 
-        new_count = 0
-        if not write_errors:
-            new_count = extraction_store.record_submission(
-                job,
-                chunk_index,
-                resolved_triples,
-                validation.duplicate_count,
-                len(validation.rejected) + len(semantic_rejected),
-                evidence_items,
-            )
-
-        # 记录进度
-        extraction_store.mark_chunk_done(
-            job, chunk_index, new_count, len(validation.rejected) + len(semantic_rejected)
-        )
-
-        # 组装响应
-        response = {
-            "accepted": len(resolved_triples),
-            "duplicate_count": validation.duplicate_count + recorded_duplicate_count,
-            "new_triples": new_count,
-            "semantic_pending": semantic_pending,
-            "semantic_rejected": semantic_rejected,
-            "rejected": [
-                {"triple": r.triple, "reason": r.reason} for r in validation.rejected
-            ] + [
-                item for item in semantic_rejected
-            ],
-            "write_errors": write_errors,
-            "disambiguation_candidates": extraction_store.collect_disambiguation_candidates(job),
-        }
-        nxt = job.pending_chunks()
-        response["chunks_remaining"] = len(nxt)
-        if nxt:
-            response["next_chunk"] = _next_chunk_payload(job, nxt[0])
-            response["next_step"] = (
-                "根据 rejected 中的 reason 修正三元组可随下一块重新提交；"
-                f"抽取 next_chunk 后调用 submit_triples(job_id, {nxt[0]}, triples)"
-            )
-        else:
-            response["state"] = "finished"
-            response["summary"] = job.summary()
-
-        return json.dumps(response, ensure_ascii=False)
+    return json.dumps(response, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -610,18 +735,21 @@ def resubmit_triples(job_id: str, triples: list) -> str:
             return f"任务不存在: {job_id}"
 
         # 重新校验三元组（同样支持 rejected 原因回流）
-        schema_obj = parse_and_validate_schema(job.schema_yaml)
+        schema_obj = _parse_schema_cached(job.schema_yaml)
         validation = validate_triples(triples, schema_obj)
 
         resolved_triples = []
         for triple in validation.accepted:
+            embedding_model = triple.pop("embedding_model", None)
             head = extraction_store.resolve_entity(
                 job, triple["head_type"], triple["head"], triple.get("head_canonical_id"),
                 mention_embedding=triple.pop("head_mention_embedding", None),
+                model_tag=embedding_model,
             )
             tail = extraction_store.resolve_entity(
                 job, triple["tail_type"], triple["tail"], triple.get("tail_canonical_id"),
                 mention_embedding=triple.pop("tail_mention_embedding", None),
+                model_tag=embedding_model,
             )
             triple["head_canonical_id"] = head["entity_id"]
             triple["tail_canonical_id"] = tail["entity_id"]
@@ -641,7 +769,7 @@ def resubmit_triples(job_id: str, triples: list) -> str:
         for triple in new_triples:
             key = extraction_store.triple_key(triple)
             job.triple_registry[key] = {"triple": triple, "sources": ["resubmit"]}
-        extraction_store._save(job)
+        extraction_store._save(job, section="triples")
 
         # 写入 Neo4j（单块事务批）——注意：不 mark_chunk_done，不改变块进度
         write_errors = []
@@ -670,13 +798,52 @@ def resubmit_triples(job_id: str, triples: list) -> str:
 
 @mcp.tool()
 def get_job_status(job_id: str) -> str:
-    """查询抽取任务进度（已完成块数、三元组数、状态）。"""
+    """查询抽取任务进度（已完成块数、三元组数、状态、未裁决消歧数）。"""
     import json
 
     job = extraction_store.load_job(job_id)
     if job is None:
         return f"任务不存在: {job_id}"
     return json.dumps(job.summary(), ensure_ascii=False)
+
+
+@mcp.tool()
+def list_jobs() -> str:
+    """列出全部抽取任务摘要（按更新时间降序），用于找回 job_id 或查看历史任务。"""
+    import json
+
+    jobs = extraction_store.list_jobs()
+    return json.dumps({
+        "count": len(jobs),
+        "jobs": jobs,
+        "hint": "用 get_job_status(job_id) 查看详情，resume_extraction(job_id) 续传",
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def delete_job(job_id: str) -> str:
+    """删除抽取任务（含进度目录）。注意：不会删除已写入 Neo4j 的图数据。
+
+    HTTP 暴露模式（已设置 MCP_AUTH_TOKEN）下禁用——防止任意客户端删除任务进度。
+
+    Args:
+        job_id: 任务 ID（用 list_jobs 查找）
+    """
+    if get_auth_token():
+        return "HTTP 暴露模式下已禁用 delete_job（防止任务进度被任意客户端删除）。"
+    ok = extraction_store.delete_job(job_id)
+    return f"已删除: {job_id}" if ok else f"任务不存在: {job_id}"
+
+
+@mcp.tool()
+def get_graph_stats() -> str:
+    """图谱统计（节点/关系按类型计数，总节点数/总关系数），无需写 Cypher。"""
+    import json
+
+    err = _ensure_graph_configured()
+    if err:
+        return err
+    return json.dumps(graph_store.get_statistics(), ensure_ascii=False, default=str)
 
 
 @mcp.tool()
@@ -797,7 +964,7 @@ def merge_entities(job_id: str, source_entity_id: str, target_entity_id: str) ->
         target["status"] = "confirmed"
         del job.entity_registry[source_entity_id]
         job.updated_at = time.time()
-        extraction_store._save(job)
+        extraction_store._save(job, section="entities")
 
         remaining = extraction_store.collect_disambiguation_candidates(job)
         return json.dumps({
@@ -815,8 +982,10 @@ def merge_entities(job_id: str, source_entity_id: str, target_entity_id: str) ->
 def query_graph(cypher: str, limit: int = 100) -> str:
     """执行只读 Cypher 查询（验证抽取结果）。
 
-    白名单：仅允许 MATCH/OPTIONAL/WITH/RETURN/UNWIND 开头的只读查询，
-    禁止 CREATE/MERGE/DELETE/SET/CALL 等写操作；未写 LIMIT 自动追加。
+    白名单：仅允许 MATCH/OPTIONAL/WITH/RETURN/UNWIND/SHOW 开头的只读查询，
+    以及 CALL db.labels()/db.schema()/db.relationshipTypes()/db.indexes()/db.constraints()
+    等只读系统调用；写关键字（CREATE/MERGE/DELETE/SET 等）一律拒绝。
+    无论查询是否自带 LIMIT，都强制夹紧到单次上限（默认 100，最大 1000）。
     """
     import json
 

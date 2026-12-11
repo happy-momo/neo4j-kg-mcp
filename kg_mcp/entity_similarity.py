@@ -101,13 +101,15 @@ def cosine_similarity(a: List[float], b: List[float]) -> float:
 def find_embedding_candidates(mention: str, mention_embedding: List[float],
                               registry: Dict[str, Dict],
                               entity_type: str, threshold: float = 0.80,
-                              top_k: int = 3) -> List[Dict]:
+                              top_k: int = 3,
+                              model_tag: str | None = None) -> List[Dict]:
     """
     embedding 通道候选：mention 向量 vs registry 中带 _embedding 的同类型实体。
 
     与 find_candidates 同构：name/alias 归一化后与 mention 精确相等的条目排除
     （精确命中属 resolve_entity 字符串通道职责，不该出现在候选里）；
-    无 _embedding 的条目跳过。
+    无 _embedding 的条目跳过；model_tag 空间隔离——存量实体带 tag 且与当前
+    tag 不同则不可比（宁漏勿误），双方均无 tag 时保持可比（向后兼容）。
 
     Returns:
         [{"entity_id": ..., "name": ..., "score": ...}] 按分数降序，最多 top_k 条
@@ -123,6 +125,9 @@ def find_embedding_candidates(mention: str, mention_embedding: List[float],
         vec = entry.get("_embedding")
         if not vec:
             continue
+        entry_tag = entry.get("model_tag")
+        if entry_tag and model_tag and entry_tag != model_tag:
+            continue  # 不同向量空间，不可比
         names = [entry.get("name", "")] + list(entry.get("aliases", []))
         if any(_normalize(n) == normalized for n in names if n):
             continue  # 精确相等 → 不是候选

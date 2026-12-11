@@ -60,7 +60,12 @@ class JobState:
         return round((len(self.completed) + len(self.failed)) / self.total_chunks * 100, 1)
 
     def summary(self) -> Dict:
-        return {
+        # 未裁决消歧数量：任务完成后仍存在时提示"消歧未闭环"
+        pending = sum(
+            1 for entry in self.entity_registry.values()
+            if entry.get("status") == "suspect_duplicate"
+        )
+        out = {
             "job_id": self.job_id,
             "document": self.document_name,
             "state": self.state(),
@@ -75,12 +80,26 @@ class JobState:
             "duplicate_triples": self.write_stats.get("duplicate_triples", 0),
             "total_rejected": self.total_rejected,
             "entity_count": len(self.entity_registry),
+            "pending_disambiguation": pending,
             "document_id": self.document_id,
             "document_sha256": self.document_sha256,
             "evidence_count": sum(len(items) for items in self.evidence.values()),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if pending:
+            out["disambiguation_candidates"] = [
+                {
+                    "new_mention": e.get("name", ""),
+                    "new_type": e.get("type", ""),
+                    "new_entity_id": eid,
+                    "candidates": e.get("disambiguation", []),
+                }
+                for eid, e in self.entity_registry.items()
+                if e.get("status") == "suspect_duplicate"
+            ]
+            out["note"] = "任务已完成但存在未裁决的疑似重复实体；请用 confirm_entities / merge_entities 闭环"
+        return out
 
     def state(self) -> str:
         if len(self.completed) + len(self.failed) >= self.total_chunks:
@@ -129,7 +148,7 @@ class ExtractionStore:
             document_id=document_id,
             document_sha256=document_sha256,
         )
-        self._save(job)
+        self._save_all(job)
         return job
 
     def load_job(self, job_id: str) -> Optional[JobState]:
@@ -182,14 +201,14 @@ class ExtractionStore:
         job.total_triples += accepted
         job.total_rejected += rejected
         job.updated_at = time.time()
-        self._save(job)
+        self._save(job, section="meta")
 
     def mark_chunk_failed(self, job: JobState, chunk_index: int):
         """标记某块失败（Agent 明确放弃）"""
         if chunk_index not in job.failed:
             job.failed.append(chunk_index)
         job.updated_at = time.time()
-        self._save(job)
+        self._save(job, section="meta")
 
     def record_submission(self, job: JobState, chunk_index: int,
                           accepted_triples: List[Dict],
@@ -236,7 +255,11 @@ class ExtractionStore:
             job.write_stats.get("new_triples", 0) + new_count
         )
         job.updated_at = time.time()
-        self._save(job)
+        # resolve_entity 在提交前更新了 entity_registry（新实体/别名/状态），
+        # 此处一并落盘 entities，保证注册结果在重启后不丢
+        self._save(job, section="entities")
+        self._save(job, section="triples")
+        self._save(job, section="meta")
         return new_count
 
     @staticmethod
@@ -263,7 +286,8 @@ class ExtractionStore:
 
     def resolve_entity(self, job: JobState, entity_type: str,
                        mention: str, explicit_id: Optional[str] = None,
-                       mention_embedding: Optional[List[float]] = None) -> Dict:
+                       mention_embedding: Optional[List[float]] = None,
+                       model_tag: Optional[str] = None) -> Dict:
         """按作业内别名或规范 ID 消歧实体。
 
         优先级：explicit_id > 字符串精确命中 > embedding 复用（cos ≥ 0.92，
@@ -271,7 +295,9 @@ class ExtractionStore:
         合并回流，status=suspect_duplicate，由 Agent 裁决）> 新建 candidate。
 
         mention_embedding 为可选字段（宿主 Agent 产出的向量）；不传时行为与
-        纯字符串通道完全一致。
+        纯字符串通道完全一致。model_tag 标识向量来源（embedding_model）：
+        与存量实体 tag 不同则视为不同向量空间、不可比（宁漏勿误）；
+        双方均无 tag 时保持可比（向后兼容）。
         """
         mention = str(mention).strip()
         normalized = re.sub(r"\s+", "", mention).lower()
@@ -299,7 +325,7 @@ class ExtractionStore:
         # embedding 复用：宿主模型的语义级相似（cos ≥ 0.92）直接归一，不建 suspect
         if mention_embedding:
             reuse_entry = self._find_embedding_reuse(
-                job, entity_type, normalized, mention_embedding)
+                job, entity_type, normalized, mention_embedding, model_tag)
             if reuse_entry is not None:
                 reuse_entry.setdefault("aliases", [])
                 if mention not in reuse_entry["aliases"]:
@@ -318,6 +344,7 @@ class ExtractionStore:
             emb_cands = find_embedding_candidates(
                 mention, mention_embedding, job.entity_registry, entity_type,
                 threshold=self.EMBED_CANDIDATE_THRESHOLD, top_k=self.SUSPECT_TOP_K,
+                model_tag=model_tag,
             )
             candidates = self._merge_candidates(candidates, emb_cands)
 
@@ -342,13 +369,19 @@ class ExtractionStore:
             }
         if mention_embedding:
             entry["_embedding"] = list(mention_embedding)
+            if model_tag:
+                entry["model_tag"] = model_tag
         job.entity_registry[entity_id] = entry
         return entry
 
     def _find_embedding_reuse(self, job: JobState, entity_type: str,
                               normalized: str,
-                              mention_embedding: List[float]) -> Optional[Dict]:
-        """cos ≥ EMBED_REUSE_THRESHOLD 且字符串非精确相等的已有实体（取最高分）"""
+                              mention_embedding: List[float],
+                              model_tag: Optional[str] = None) -> Optional[Dict]:
+        """cos ≥ EMBED_REUSE_THRESHOLD 且字符串非精确相等的已有实体（取最高分）。
+
+        model_tag 空间隔离：存量实体带 tag 且与当前 tag 不同 → 跳过（不可比）。
+        """
         best_id: Optional[str] = None
         best_score = self.EMBED_REUSE_THRESHOLD
         for entity_id, entry in job.entity_registry.items():
@@ -360,6 +393,9 @@ class ExtractionStore:
             vec = entry.get("_embedding")
             if not vec:
                 continue
+            entry_tag = entry.get("model_tag")
+            if entry_tag and model_tag and entry_tag != model_tag:
+                continue  # 不同向量空间，不可比（宁漏勿误）
             score = cosine_similarity(mention_embedding, vec)
             if score >= best_score:
                 best_id, best_score = entity_id, score
@@ -384,7 +420,7 @@ class ExtractionStore:
         if entry.get("status") == "suspect_duplicate":
             entry["status"] = "confirmed"
             job.updated_at = time.time()
-            self._save(job)
+            self._save(job, section="entities")
         return True
 
     def collect_disambiguation_candidates(self, job: JobState) -> List[Dict]:
@@ -400,13 +436,118 @@ class ExtractionStore:
                 })
         return out
 
-    def _save(self, job: JobState):
-        """原子写落盘"""
-        path = self._job_path(job.job_id)
+    # ---- 分片持久化 ----
+    # JobState 按读写特征分四个文件落盘，避免高频全量重写整份状态
+    # （embedding 向量 + 全量三元组 + 文档全文单文件重写是长任务的 I/O 瓶颈）：
+    #   chunks.json   chunk_texts/total_chunks/chunk_size，仅 create_job 写一次
+    #   meta.json     进度与计数（completed/failed/total_*/write_stats），高频小写
+    #   entities.json entity_registry（含 _embedding），出现新实体/裁决时写
+    #   triples.json  triple_registry/chunk_submissions/evidence，提交时写
+
+    _SECTION_FIELDS = {
+        "chunks": ("chunk_texts", "total_chunks", "chunk_size"),
+        "meta": ("job_id", "document_name", "schema_yaml",
+                 "completed", "failed", "total_triples", "total_rejected",
+                 "created_at", "updated_at", "document_id", "document_sha256"),
+        "entities": ("entity_registry",),
+        "triples": ("triple_registry", "chunk_submissions", "evidence"),
+    }
+
+    def _section_path(self, job_id: str, section: str) -> Path:
+        return self.data_dir / job_id / f"{section}.json"
+
+    def _write_section(self, job: JobState, section: str):
+        """原子写单个分片"""
+        path = self._section_path(job.job_id, section)
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {name: getattr(job, name)
+                   for name in self._SECTION_FIELDS[section]}
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(job), ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str),
+                       encoding="utf-8")
         os.replace(tmp, path)
+
+    def _save(self, job: JobState, section: Optional[str] = None):
+        """按分片落盘。
+
+        section 指定本次变更所属分片（meta/entities/triples/chunks），只写该分片；
+        不传 section（或 "all"）时写全部分片——保留旧调用方的兼容语义。
+        """
+        if section is None or section == "all":
+            self._save_all(job)
+            return
+        self._write_section(job, section)
+
+    def _save_all(self, job: JobState):
+        """初始化/迁移：写全部四个分片"""
+        for section in self._SECTION_FIELDS:
+            self._write_section(job, section)
+
+    def load_job(self, job_id: str) -> Optional[JobState]:
+        """加载任务：合并读四个分片重建状态；不存在返回 None。
+
+        旧格式兼容：目录下只有历史单文件 job.json 时惰性迁移为分片（旧文件保留）。
+        """
+        legacy_path = self._job_path(job_id)
+        sections_dir = self.data_dir / job_id
+        has_sections = (sections_dir / "meta.json").exists()
+        if not has_sections and not legacy_path.exists():
+            return None
+
+        data: Dict = {}
+        if not has_sections and legacy_path.exists():
+            # 旧单文件格式 → 读取后惰性迁移
+            try:
+                data = json.loads(legacy_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                return None
+            job = self._job_from_dict(data)
+            if job is not None:
+                self._save_all(job)
+            return job
+
+        def _read(section: str) -> Dict:
+            path = sections_dir / f"{section}.json"
+            if not path.exists():
+                return {}
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                return {}
+
+        merged: Dict = {}
+        for section in self._SECTION_FIELDS:
+            merged.update(_read(section))
+        return self._job_from_dict(merged)
+
+    def _job_from_dict(self, data: Dict) -> Optional[JobState]:
+        """dict → JobState（load_job 共用解析逻辑）"""
+        if not data.get("job_id"):
+            return None
+        try:
+            return JobState(
+                job_id=data["job_id"],
+                document_name=data.get("document_name", "document"),
+                schema_yaml=data.get("schema_yaml", ""),
+                chunk_size=data.get("chunk_size", 2000),
+                total_chunks=data.get("total_chunks", 0),
+                chunk_texts=data.get("chunk_texts", []),
+                completed=data.get("completed", []),
+                failed=data.get("failed", []),
+                total_triples=data.get("total_triples", 0),
+                total_rejected=data.get("total_rejected", 0),
+                created_at=data.get("created_at", 0),
+                updated_at=data.get("updated_at", 0),
+                document_id=data.get("document_id", ""),
+                document_sha256=data.get("document_sha256", ""),
+                entity_registry=data.get("entity_registry", {}),
+                triple_registry=data.get("triple_registry", {}),
+                chunk_submissions=data.get("chunk_submissions", {}),
+                evidence=data.get("evidence", {}),
+                write_stats=data.get("write_stats", {}),
+            )
+        except KeyError:
+            return None
 
     def delete_job(self, job_id: str) -> bool:
         """删除任务（含进度目录）"""

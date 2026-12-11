@@ -117,10 +117,14 @@ def generate_upsert_query(triple: dict) -> CypherQuery:
         triple.get(key) is not None
         for key in ("evidence_quote", "evidence_start", "evidence_end")
     )
+    # statement_type/confidence 是置信度分层标记，无条件写入（unverified 也要落库可查询）；
+    # evidence_* 三件与溯源属性仍随证据存在
+    always_write = {"statement_type", "confidence", "job_id", "document_id", "chunk_index"}
     relation_properties = {
         key: sanitize_value(triple[key])
         for key in relation_property_keys
-        if has_evidence and key in triple and triple[key] is not None
+        if key in triple and triple[key] is not None
+        and (has_evidence or key in always_write)
     }
     if relation_properties:
         params["relation_properties"] = relation_properties

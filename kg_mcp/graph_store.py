@@ -76,12 +76,14 @@ class GraphStore:
         """
         在单个事务中执行一批参数化 MERGE 查询。
 
+        批内任一条失败时整批回滚，随后**降级为逐条重放**：失败被隔离到单条，
+        其余合法条目照常入库并计数（避免 1 条坏三元组连坐整批 49 条）。
+
         Returns:
             (成功条数, 错误信息列表)
         """
         self._ensure_driver()
         errors: List[str] = []
-        succeeded = 0
 
         try:
             with self._driver.session() as session:
@@ -90,24 +92,44 @@ class GraphStore:
                     for q in queries:
                         try:
                             tx.run(q.query, **q.parameters)
-                            succeeded += 1
                         except Exception as e:
                             errors.append(f"{q.query[:80]}...: {e}")
                     if errors:
-                        # 事务内任一失败 -> 回滚整批，保证一致性
+                        # 事务内任一失败 -> 回滚整批，降级逐条重放隔离失败
                         tx.rollback()
-                        return 0, errors
+                        return self._replay_individually(queries)
                     tx.commit()
                 except Exception:
                     tx.rollback()
                     raise
         except Exception as e:
-            return 0, [f"事务执行失败: {e}"]
+            # 连接/会话级失败：整批降级逐条（每条独立事务，可部分成功）
+            return self._replay_individually(queries, prefix=f"批事务失败({e})，逐条重放: ")
 
+        return len(queries), errors
+
+    def _replay_individually(self, queries: List[CypherQuery],
+                             prefix: str = "") -> Tuple[int, List[str]]:
+        """逐条独立重放：失败隔离到单条，成功条目照常入库"""
+        succeeded = 0
+        errors: List[str] = []
+        try:
+            with self._driver.session() as session:
+                for q in queries:
+                    try:
+                        session.run(q.query, **q.parameters)
+                        succeeded += 1
+                    except Exception as e:
+                        errors.append(f"{prefix}{q.query[:80]}...: {e}")
+        except Exception as e:
+            errors.append(f"逐条重放失败: {e}")
         return succeeded, errors
 
     def write_triples_with_stats(self, queries: List[CypherQuery]) -> Tuple[Dict, List[str]]:
-        """执行批量写入并返回 Neo4j 实际创建统计。"""
+        """执行批量写入并返回 Neo4j 实际创建统计。
+
+        批事务失败时降级为逐条重放（失败隔离到单条，stats 逐条累加）。
+        """
         self._ensure_driver()
         errors: List[str] = []
         stats = {
@@ -130,9 +152,34 @@ class GraphStore:
                     tx.commit()
                 except Exception as e:
                     tx.rollback()
-                    errors.append(f"事务执行失败: {e}")
+                    return self._replay_individually_with_stats(queries)
         except Exception as e:
-            errors.append(f"事务执行失败: {e}")
+            return self._replay_individually_with_stats(queries)
+        return stats, errors
+
+    def _replay_individually_with_stats(self, queries: List[CypherQuery]) -> Tuple[Dict, List[str]]:
+        """逐条独立重放并累计 counters 统计"""
+        errors: List[str] = []
+        stats = {
+            "nodes_created": 0,
+            "relationships_created": 0,
+            "properties_set": 0,
+        }
+        try:
+            with self._driver.session() as session:
+                for q in queries:
+                    try:
+                        result = session.run(q.query, **q.parameters)
+                        summary = result.consume()
+                        counters = getattr(summary, "counters", None)
+                        if counters:
+                            stats["nodes_created"] += counters.nodes_created
+                            stats["relationships_created"] += counters.relationships_created
+                            stats["properties_set"] += counters.properties_set
+                    except Exception as e:
+                        errors.append(f"{q.query[:80]}...: {e}")
+        except Exception as e:
+            errors.append(f"逐条重放失败: {e}")
         return stats, errors
 
     # ---- 只读查询（白名单） ----
