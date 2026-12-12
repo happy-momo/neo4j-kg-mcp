@@ -52,11 +52,6 @@ class FakeDriver:
         return FakeSession()
 
 
-class FakeDriver:
-    def session(self):
-        return FakeSession()
-
-
 @pytest.fixture
 def e2e(monkeypatch, tmp_store, tmp_path):
     """完整环境：fake Neo4j + 临时 job 存储 + 两个临时文档"""

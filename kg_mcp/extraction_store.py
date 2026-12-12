@@ -15,7 +15,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -150,37 +150,6 @@ class ExtractionStore:
         )
         self._save_all(job)
         return job
-
-    def load_job(self, job_id: str) -> Optional[JobState]:
-        """加载任务（含全部状态）；不存在返回 None"""
-        path = self._job_path(job_id)
-        if not path.exists():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return JobState(
-                job_id=data["job_id"],
-                document_name=data["document_name"],
-                schema_yaml=data["schema_yaml"],
-                chunk_size=data["chunk_size"],
-                total_chunks=data["total_chunks"],
-                chunk_texts=data["chunk_texts"],
-                completed=data.get("completed", []),
-                failed=data.get("failed", []),
-                total_triples=data.get("total_triples", 0),
-                total_rejected=data.get("total_rejected", 0),
-                created_at=data.get("created_at", 0),
-                updated_at=data.get("updated_at", 0),
-                document_id=data.get("document_id", ""),
-                document_sha256=data.get("document_sha256", ""),
-                entity_registry=data.get("entity_registry", {}),
-                triple_registry=data.get("triple_registry", {}),
-                chunk_submissions=data.get("chunk_submissions", {}),
-                evidence=data.get("evidence", {}),
-                write_stats=data.get("write_stats", {}),
-            )
-        except (json.JSONDecodeError, KeyError):
-            return None
 
     def list_jobs(self) -> List[Dict]:
         """列出所有任务摘要"""

@@ -1,14 +1,12 @@
 """安全修复测试：HTTP 鉴权、路径沙箱、query_readonly LIMIT 夹紧与 db.* 放行"""
 
 import asyncio
-import os
 
 import pytest
 
-from kg_mcp.doc_loader import _check_sandbox, _validate_path, load_and_chunk
+from kg_mcp.doc_loader import _validate_path, load_and_chunk
 from kg_mcp.graph_store import GraphStore
 from kg_mcp.server import StaticTokenVerifier, _make_server
-
 
 # ==================== 1. HTTP Bearer 鉴权 ====================
 

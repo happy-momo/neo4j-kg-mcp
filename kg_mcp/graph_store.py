@@ -150,10 +150,10 @@ class GraphStore:
                             stats["relationships_created"] += counters.relationships_created
                             stats["properties_set"] += counters.properties_set
                     tx.commit()
-                except Exception as e:
+                except Exception:
                     tx.rollback()
                     return self._replay_individually_with_stats(queries)
-        except Exception as e:
+        except Exception:
             return self._replay_individually_with_stats(queries)
         return stats, errors
 

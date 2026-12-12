@@ -5,12 +5,10 @@ import json
 
 import pytest
 
-sys_path_guard = None  # conftest 已处理 sys.path
-
 from kg_mcp import server as srv
+from kg_mcp.cypher import CypherQuery
 from kg_mcp.extraction_store import ExtractionStore
 from kg_mcp.graph_store import GraphStore
-from kg_mcp.cypher import CypherQuery
 from kg_mcp.schema_manager import parse_and_validate_schema
 
 SCHEMA = """entities:
@@ -57,7 +55,6 @@ class TestShardedPersistence:
         store.mark_chunk_done(job, 0, accepted=3, rejected=0)
 
         # 手工模拟旧格式：读出分片状态写成单文件 job.json
-        from kg_mcp.extraction_store import asdict
         legacy_dir = store.data_dir / job.job_id
         legacy = {}
         for section_file in legacy_dir.glob("*.json"):
@@ -284,7 +281,7 @@ class TestDisambiguationVisibility:
         schema = parse_and_validate_schema(SCHEMA)
         job = tmp_store.create_job("doc", schema, ["块0"], 2000)
         tmp_store.resolve_entity(job, "A", "智谱")
-        suspect = tmp_store.resolve_entity(job, "A", "智谱公司")
+        tmp_store.resolve_entity(job, "A", "智谱公司")
         tmp_store._save(job)
         summary = job.summary()
         assert summary["pending_disambiguation"] == 1
