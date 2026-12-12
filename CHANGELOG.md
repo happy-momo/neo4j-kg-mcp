@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-12
+
+### Added
+- 状态分片持久化：job 状态按读写特征拆为 chunks/meta/entities/triples 四文件，
+  高频写入不再重写整份 job.json（含 embedding 向量）；旧单文件格式惰性迁移。
+  实测单次提交重写 606KB→20KB（约 30x），1000 块任务总写入 592MB→19MB
+- 批量提交通道 `submit_triples_batch`：一次往返最多 10 块，单锁处理、单条失败隔离
+- 新工具 `list_jobs` / `delete_job`（HTTP 暴露模式禁用）/ `get_graph_stats`
+- 消歧可见性：job summary 带 `pending_disambiguation` 计数，finished 时列全量未裁决项
+- `embedding_model` 空间标记：声明向量来源，异 tag 向量不可比（宁漏勿误），无 tag 向后兼容
+
+### Changed
+- 无证据三元组打 `statement_type=unverified` + `confidence=0` 入库（可查询分层）；
+  `semantic_pending` 孤儿字段移除，改为 `unverified_count` 计数
+- token 经济：schema 解析进程内缓存（lru_cache）；块 0 携带完整 instructions，
+  后续块仅 reminder，消除约束文本随块数线性重复
+- 写入失败隔离：批事务失败降级逐条重放，单条坏三元组不再连坐整批 49 条
+- 工具总数 12 → 16
+
+### Fixed
+- 修复分片重构遗留的重复 `load_job` 定义（旧版本仅能读单文件格式，被新版静默覆盖）
+- 通过 CI ruff 检查（E/F/I/W）：清理冗余定义、未用导入、import 排序、文件末尾换行
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed

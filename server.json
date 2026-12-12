@@ -3,7 +3,7 @@
   "name": "io.github.happy-momo/neo4j-kg-mcp",
   "title": "Neo4j Knowledge Graph MCP Server",
   "description": "Zero-LLM-config MCP server: your agent extracts entities from docs into Neo4j knowledge graphs.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "repository": {
     "url": "https://github.com/happy-momo/neo4j-kg-mcp",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "neo4j-kg-mcp",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "transport": {
         "type": "stdio"
       },
