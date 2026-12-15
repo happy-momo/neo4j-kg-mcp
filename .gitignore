@@ -12,7 +12,10 @@ venv/
 *.log
 
 # 本地草稿脚本（不入库；测试已入库到 tests/）
-scripts/
+# 注意写 scripts/* 而非 scripts/——目录级忽略无法用白名单重新包含其中文件
+scripts/*
+!scripts/render_frames.py
+!scripts/make_gif.py
 # 本地工具缓存与 AI 助手工作目录（不入库）
 .claude/
 .ruff_cache/

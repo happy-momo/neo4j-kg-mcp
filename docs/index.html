@@ -104,6 +104,16 @@ schemaPanel.position.set(0, 2.2, -2);
 schemaPanel.visible = false;
 sceneRT.add(schemaPanel);
 
+// SCHEMA 面板闪烁光标（_ 表示输入待续，让幕2 静止段有生命感）
+const schemaCursor = new THREE.Mesh(
+  new THREE.BoxGeometry(0.12, 0.06, 0.01),
+  new THREE.MeshBasicMaterial({ color: PAL.text })
+);
+schemaCursor.position.set(1.45, 1.5, -1.99);
+schemaCursor.visible = false;
+sceneRT.add(schemaCursor);
+
+
 cameraRT.position.set(6, 5, 8);
 cameraRT.lookAt(0, 1, 0);
 
@@ -139,9 +149,10 @@ function act1Documents(t) {
 }
 
 function act2Schema(t) {
-  // 3-6s：面板阶梯展开出现
+  // 3-6s：面板阶梯展开出现；光标 0.5s 周期闪烁
   const local = t - 3;
   schemaPanel.visible = local > 0;
+  schemaCursor.visible = schemaPanel.visible && Math.floor((t - 3.5) / 0.5) % 2 === 0;
   if (!schemaPanel.visible) return;
   popIn(schemaPanel, Math.min(1, local / 0.8));
 }
@@ -229,11 +240,12 @@ const graphEdges = EDGE_PAIRS.map(([a, b]) => {
 });
 
 function act4Graph(t) {
-  // 11-15s：节点依次弹出（每 0.4s 一个），边随后画出
+  // 11-15s：节点依次弹出（每 0.4s 一个）+ 慢速阶梯自转；边随后画出
   const local = t - 11;
   graphNodes.forEach((n, i) => {
     const lt = (local - i * 0.4) / 0.5;
     popIn(n, Math.min(1, Math.max(0, lt)));
+    n.rotation.y = quantize(t * 0.5 + i, Math.PI / 8) % (Math.PI * 2);
   });
   graphEdges.forEach((e, i) => {
     const lt = (local - 0.8 - i * 0.3) / 0.4;
