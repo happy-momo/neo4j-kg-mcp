@@ -51,14 +51,6 @@ const grid = new THREE.GridHelper(40, 40, PAL.grid, PAL.grid);
 grid.material.opacity = 0.35; grid.material.transparent = true;
 sceneRT.add(grid);
 
-// 测试立方体（Task 2 起替换为真实场景对象）
-const probe = new THREE.Mesh(
-  new THREE.BoxGeometry(1, 1, 1),
-  new THREE.MeshLambertMaterial({ color: PAL.blue })
-);
-probe.position.set(0, 0.5, 0);
-sceneRT.add(probe);
-
 // ===== 场景对象 =====
 // 幕1：4 份文档（low-poly 薄盒，色角标区分格式）
 const DOC_DEFS = [
@@ -156,11 +148,168 @@ function act2Schema(t) {
 
 const timeline = [act1Documents, act2Schema];
 
-function frame(now) {
-  const elapsed = ((now - t0) / 1000) % KG_TIMELINE.DURATION;
-  timeline.forEach(fn => fn(elapsed));
+// ===== 幕3：Agent 球 + 三元组粒子 =====
+const agentBall = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(0.35, 0),   // low-poly 球
+  new THREE.MeshLambertMaterial({ color: PAL.yellow, emissive: PAL.yellow, emissiveIntensity: 0.4 })
+);
+agentBall.visible = false;
+sceneRT.add(agentBall);
 
-  // 渲染主场景进低分辨率 target，再整屏贴回
+const triples = [];   // {mesh}
+for (let i = 0; i < 9; i++) {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(0.22, 0.22, 0.22),
+    new THREE.MeshLambertMaterial({ color: [PAL.cyan, PAL.orange, PAL.pink][i % 3] })
+  );
+  m.visible = false;
+  sceneRT.add(m);
+  triples.push(m);
+}
+
+function act3Extract(t) {
+  // 6-11s：Agent 在文档上方左右扫描（quantize 阶梯移动），周期性发射粒子
+  const local = t - 6;
+  agentBall.visible = local > 0 && local < 5;
+  if (!agentBall.visible) return;
+  const sweep = Math.sin(local * 2.2);                     // -1..1
+  agentBall.position.set(quantize(-6 + sweep * 2.5), 1.8, 0.4);
+
+  // 每 0.8s 发射 3 个粒子（三连发）
+  const emitT = Math.floor(local / 0.8) * 0.8;
+  const idx = Math.floor(local / 0.8) * 3;
+  for (let k = 0; k < 3; k++) {
+    const p = triples[(idx + k) % triples.length];
+    const it = local - emitT - k * 0.1;                    // 粒子起飞后的时间
+    if (it > 0) {
+      p.visible = true;
+      const prog = Math.min(1, it / 1.2);
+      // 从 Agent 位置飞向右侧图谱区（-6 → 4）
+      p.position.set(
+        quantize(agentBall.position.x + prog * (4 - agentBall.position.x)),
+        quantize(1.8 - prog * 0.8 + Math.sin(prog * Math.PI) * 0.6),
+        quantize(0.4)
+      );
+    }
+  }
+}
+
+// ===== 幕4：图谱生长 =====
+const NODE_DEFS = [
+  { x: 4.0, y: 1.2, z: -1.0, color: PAL.cyan   },
+  { x: 5.2, y: 0.6, z:  0.5, color: PAL.orange },
+  { x: 3.0, y: 0.5, z:  1.0, color: PAL.pink   },
+  { x: 4.6, y: 2.0, z:  0.8, color: PAL.green  },
+  { x: 5.8, y: 1.6, z: -0.8, color: PAL.blue   },
+  { x: 3.6, y: 2.2, z:  0.2, color: PAL.yellow },
+  { x: 6.4, y: 0.8, z:  0.0, color: PAL.cyan   },
+  { x: 4.2, y: 0.4, z: -1.8, color: PAL.pink   },
+];
+const graphGroup = new THREE.Group();
+sceneRT.add(graphGroup);
+const graphNodes = NODE_DEFS.map(d => {
+  const m = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.3, 0),
+    new THREE.MeshLambertMaterial({ color: d.color })
+  );
+  m.position.set(d.x, d.y, d.z);
+  m.scale.setScalar(0.001);
+  graphGroup.add(m);
+  return m;
+});
+const EDGE_PAIRS = [[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[5,7],[6,7],[0,3]];
+const graphEdges = EDGE_PAIRS.map(([a, b]) => {
+  const g = new THREE.BufferGeometry().setFromPoints([
+    graphNodes[a].position, graphNodes[b].position
+  ]);
+  const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: PAL.grid }));
+  line.scale.setScalar(0.001);
+  graphGroup.add(line);
+  return line;
+});
+
+function act4Graph(t) {
+  // 11-15s：节点依次弹出（每 0.4s 一个），边随后画出
+  const local = t - 11;
+  graphNodes.forEach((n, i) => {
+    const lt = (local - i * 0.4) / 0.5;
+    popIn(n, Math.min(1, Math.max(0, lt)));
+  });
+  graphEdges.forEach((e, i) => {
+    const lt = (local - 0.8 - i * 0.3) / 0.4;
+    const s = Math.min(1, Math.max(0, lt));
+    e.scale.setScalar(Math.max(s, 0.001));
+  });
+}
+
+// ===== 幕5：镜头拉远定格 + HUD =====
+function act5Camera(t) {
+  const local = t - 15;
+  if (local < 0) return;
+  const back = Math.min(1, local / 1.5);
+  cameraRT.position.set(quantize(6 + back * 3), quantize(5 + back * 2), quantize(8 + back * 3));
+  cameraRT.lookAt(0, 1, 0);
+}
+
+const hud = document.createElement('div');
+hud.className = 'ui hud';
+hud.innerHTML = '<div class="title">neo4j-kg-mcp</div><div class="sub">MERGE ✓ idempotent · schema-driven · agent-powered</div>';
+document.body.appendChild(hud);
+const hudStyle = document.createElement('style');
+hudStyle.textContent = `
+  .hud { position: fixed; left: 0; right: 0; bottom: 4%;
+         text-align: center; font-family: monospace; color: #e6edf3;
+         opacity: 0; transition: opacity .5s steps(2); }
+  .hud.show { opacity: 1; }
+  .hud .title { font-size: 22px; letter-spacing: 2px; }
+  .hud .sub { font-size: 11px; color: #8b949e; margin-top: 4px; }`;
+document.head.appendChild(hudStyle);
+function hudUpdate(t) { hud.classList.toggle('show', t >= 15 && t < 17.8); }
+
+// ===== 交互：拖拽环绕（非 record 模式）=====
+let drag = { on: false, x: 0, y: 0, yaw: 0, pitch: 0.35 };
+if (!RECORD) {
+  canvas.addEventListener('pointerdown', e => { drag.on = true; drag.x = e.clientX; drag.y = e.clientY; });
+  addEventListener('pointerup',   () => drag.on = false);
+  addEventListener('pointermove', e => {
+    if (!drag.on) return;
+    drag.yaw   += (e.clientX - drag.x) * 0.008;
+    drag.pitch  = Math.max(0.1, Math.min(1.2, drag.pitch + (e.clientY - drag.y) * 0.005));
+    drag.x = e.clientX; drag.y = e.clientY;
+  });
+  addEventListener('keydown', e => { if (e.key === 'r') t0 = performance.now(); });  // R 重播
+}
+
+// ===== 幕5 镜头默认位置回填（其他幕保持基准机位）=====
+function baseCamera() {
+  cameraRT.position.set(6, 5, 8);
+  cameraRT.lookAt(0, 1, 0);
+}
+
+timeline.push(act3Extract, act4Graph, act5Camera);
+
+// ===== 每帧（含 seek 支持：截帧脚本用 __kgSeek 驱动时间轴）=====
+let seekT = null;
+window.__kgSeek = (tSec) => { seekT = tSec; };
+
+function frame(now) {
+  const elapsed = seekT !== null ? seekT
+                : ((now - t0) / 1000) % KG_TIMELINE.DURATION;
+
+  if (seekT === null && !RECORD && drag.on) {
+    // 拖拽时用球坐标环绕原点
+    const r = 11;
+    cameraRT.position.set(
+      r * Math.cos(drag.pitch) * Math.cos(drag.yaw),
+      r * Math.sin(drag.pitch),
+      r * Math.cos(drag.pitch) * Math.sin(drag.yaw));
+    cameraRT.lookAt(0, 1, 0);
+  } else {
+    baseCamera();                     // 先回基准机位，幕函数可覆盖
+    timeline.forEach(fn => fn(elapsed));
+  }
+  hudUpdate(elapsed);
+
   renderer.setRenderTarget(target);
   renderer.render(sceneRT, cameraRT);
   renderer.setRenderTarget(null);
