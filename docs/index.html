@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>neo4j-kg-mcp — pixel 3D demo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1117; overflow: hidden; }
+  /* record 模式隐藏 UI */
+  body.record .ui { display: none; }
+  #c { width: 100%; height: 100%; display: block;
+       image-rendering: pixelated; image-rendering: crisp-edges; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="assets/three.min.js"></script>
+<script>
+// ===== 全局时间轴常量（截帧脚本依赖）=====
+const KG_TIMELINE = { DURATION: 18 };
+
+// ===== record 模式：URL ?mode=record → 隐藏 UI、从头自动播 =====
+const RECORD = new URLSearchParams(location.search).get('mode') === 'record';
+if (RECORD) document.body.classList.add('record');
+
+// ===== 像素 3D 渲染管线：低分辨率 renderTarget → 最近邻放大 =====
+const RW = 480, RH = 240;               // 逻辑渲染分辨率
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+renderer.setPixelRatio(1);              // DPR 锁 1
+const target = new THREE.WebGLRenderTarget(RW, RH, {
+  minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter
+});
+const sceneRT = new THREE.Scene();      // 渲染进 target 的场景
+const cameraRT = new THREE.PerspectiveCamera(50, RW / RH, 0.1, 100);
+
+const PAL = { bg:0x0d1117, grid:0x30363d, blue:0x4c8dda, cyan:0x58a6ff,
+              orange:0xf0883e, pink:0xdb61a2, green:0x3fb950, yellow:0xe3b341,
+              text:0xe6edf3 };
+
+renderer.setClearColor(PAL.bg);
+sceneRT.background = new THREE.Color(PAL.bg);
+
+// 灯光：块状光影的关键是 1 平行光 + 1 环境光
+const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+sun.position.set(5, 10, 7);
+sceneRT.add(sun);
+sceneRT.add(new THREE.AmbientLight(0xffffff, 0.45));
+
+// 网格地面（像素感的地平参考）
+const grid = new THREE.GridHelper(40, 40, PAL.grid, PAL.grid);
+grid.material.opacity = 0.35; grid.material.transparent = true;
+sceneRT.add(grid);
+
+// 测试立方体（Task 2 起替换为真实场景对象）
+const probe = new THREE.Mesh(
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshLambertMaterial({ color: PAL.blue })
+);
+probe.position.set(0, 0.5, 0);
+sceneRT.add(probe);
+
+cameraRT.position.set(6, 5, 8);
+cameraRT.lookAt(0, 1, 0);
+
+// ===== 阶梯化缓动：量化到 0.5 网格（spec 动效纪律）=====
+function quantize(v, step = 0.5) { return Math.round(v / step) * step; }
+// t: 0-1 线性进度 → 弹性就位（阶梯 quantize 破坏平滑感）
+function popIn(obj, t) {
+  const s = quantize(t < 0.2 ? 0.1 : t < 0.5 ? 0.6 : 1.0);
+  obj.scale.setScalar(Math.max(s, 0.001));
+}
+
+// ===== 渲染循环 =====
+const rtScene = new THREE.Scene();      // 全屏 quad 场景（把 target 画到屏幕）
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quadMat = new THREE.MeshBasicMaterial({ map: target.texture });
+rtScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat));
+
+let t0 = performance.now();
+function frame(now) {
+  const elapsed = ((now - t0) / 1000) % KG_TIMELINE.DURATION;
+
+  // —— 每帧更新（Task 2/3 扩展）——
+  probe.rotation.y = quantize(elapsed * 0.8, Math.PI / 16);  // 阶梯旋转
+
+  // 渲染主场景进低分辨率 target，再整屏贴回
+  renderer.setRenderTarget(target);
+  renderer.render(sceneRT, cameraRT);
+  renderer.setRenderTarget(null);
+  renderer.render(rtScene, quadCam);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
