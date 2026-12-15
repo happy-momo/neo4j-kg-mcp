@@ -59,6 +59,59 @@ const probe = new THREE.Mesh(
 probe.position.set(0, 0.5, 0);
 sceneRT.add(probe);
 
+// ===== 场景对象 =====
+// 幕1：4 份文档（low-poly 薄盒，色角标区分格式）
+const DOC_DEFS = [
+  { label: 'PDF',  color: PAL.pink   },
+  { label: 'DOCX', color: PAL.blue   },
+  { label: 'XLSX', color: PAL.green  },
+  { label: 'TXT',  color: 0x8b949e   },
+];
+const docMeshes = DOC_DEFS.map((d, i) => {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(1.2, 0.12, 1.6),
+    new THREE.MeshLambertMaterial({ color: d.color })
+  );
+  m.position.set(-6, 0.06 + i * 0.14, 0);   // 落位：左侧堆叠
+  m.visible = false;
+  sceneRT.add(m);
+  return m;
+});
+
+// 幕2：SCHEMA.YML 面板（CanvasTexture 位图文字）
+function makeTextTexture(lines) {
+  const cv = document.createElement('canvas');
+  cv.width = 128; cv.height = 64;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, 128, 64);
+  ctx.font = '10px monospace'; ctx.textBaseline = 'top';
+  lines.forEach((line, i) => {
+    ctx.fillStyle = line.startsWith('✓') ? '#3fb950'
+                  : line.startsWith('entities') || line.startsWith('relationships') ? '#e6edf3'
+                  : '#8b949e';
+    ctx.fillText(line, 8, 8 + i * 12);
+  });
+  const tex = new THREE.CanvasTexture(cv);
+  tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+  return tex;
+}
+const SCHEMA_LINES = [
+  'SCHEMA.YML',
+  'entities:',
+  '  - Person',
+  '  - Company',
+  'relationships:',
+  '  - worksAt',
+  '✓ valid',
+];
+const schemaPanel = new THREE.Mesh(
+  new THREE.PlaneGeometry(3.6, 1.8),
+  new THREE.MeshBasicMaterial({ map: makeTextTexture(SCHEMA_LINES), transparent: true })
+);
+schemaPanel.position.set(0, 2.2, -2);
+schemaPanel.visible = false;
+sceneRT.add(schemaPanel);
+
 cameraRT.position.set(6, 5, 8);
 cameraRT.lookAt(0, 1, 0);
 
@@ -77,11 +130,35 @@ const quadMat = new THREE.MeshBasicMaterial({ map: target.texture });
 rtScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat));
 
 let t0 = performance.now();
+
+// ===== 幕函数（t: 全局秒 0-18；循环由调用方取模）=====
+function act1Documents(t) {
+  // 0-3s：每份文档依次弹入（间隔 0.5s，各 0.8s 弹入动画）
+  docMeshes.forEach((m, i) => {
+    const start = i * 0.5;
+    const local = (t - start) / 0.8;
+    m.visible = local > 0;
+    if (m.visible) {
+      const drop = quantize(Math.min(1, Math.max(0, local)));
+      m.position.y = 0.06 + i * 0.14 + (1 - drop) * 4;   // 从上方落下
+      m.scale.setScalar(Math.max(drop, 0.001));
+    }
+  });
+}
+
+function act2Schema(t) {
+  // 3-6s：面板阶梯展开出现
+  const local = t - 3;
+  schemaPanel.visible = local > 0;
+  if (!schemaPanel.visible) return;
+  popIn(schemaPanel, Math.min(1, local / 0.8));
+}
+
+const timeline = [act1Documents, act2Schema];
+
 function frame(now) {
   const elapsed = ((now - t0) / 1000) % KG_TIMELINE.DURATION;
-
-  // —— 每帧更新（Task 2/3 扩展）——
-  probe.rotation.y = quantize(elapsed * 0.8, Math.PI / 16);  // 阶梯旋转
+  timeline.forEach(fn => fn(elapsed));
 
   // 渲染主场景进低分辨率 target，再整屏贴回
   renderer.setRenderTarget(target);
