@@ -350,21 +350,32 @@ def get_schema_template(name: str) -> str:
 
 
 @mcp.tool()
-def validate_schema(schema_yaml: str) -> str:
+def validate_schema(schema: str = "", schema_yaml: str = "") -> str:
     """校验 Schema YAML。返回通过摘要或结构化错误清单（按清单修正后重新提交）。
 
     Schema 格式: entities（name + properties 列表）+ relationships（head/relation/tail）。
+
+    Args:
+        schema: Schema YAML 字符串（推荐参数名，与 start_extraction 的 schema 一致）
+        schema_yaml: 兼容别名（旧版参数名，与 schema 同时传入时报错）
     """
+    # 兼容别名处理：schema 与 schema_yaml 歧义同传时报错，不静默取一
+    if schema and schema_yaml:
+        return "参数歧义: schema 与 schema_yaml 同时传入，请只传 schema"
+    payload = schema or schema_yaml
+    if not payload:
+        return "缺少参数: 请传入 schema（Schema YAML 字符串）"
+    schema_yaml_str = payload
     try:
-        schema = parse_and_validate_schema(schema_yaml)
+        parsed = parse_and_validate_schema(schema_yaml_str)
     except SchemaValidationError as e:
         return "校验失败，请修正以下问题:\n" + "\n".join(f"- {err}" for err in e.errors)
 
     rel_lines = [f"  - {rel}: {info['head']} -> {info['tail']}"
-                 for rel, info in schema.relationships.items()]
+                 for rel, info in parsed.relationships.items()]
     return (
-        f"校验通过。\n实体类型 ({len(schema.entities)}): {schema.entity_names}\n"
-        f"关系 ({len(schema.relationships)}):\n" + "\n".join(rel_lines)
+        f"校验通过。\n实体类型 ({len(parsed.entities)}): {parsed.entity_names}\n"
+        f"关系 ({len(parsed.relationships)}):\n" + "\n".join(rel_lines)
     )
 
 

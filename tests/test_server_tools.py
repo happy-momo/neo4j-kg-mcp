@@ -42,6 +42,28 @@ class TestValidateSchemaTool:
         assert "校验通过" in out
         assert "Person" in out
 
+    def test_valid_schema_param_rename(self, valid_schema_yaml):
+        """参数统一为 schema：与 start_extraction 的 schema 参数同名（新旧 API 一致性）"""
+        out = validate_schema(schema=valid_schema_yaml)
+        assert "校验通过" in out
+
+    def test_schema_yaml_alias_compat(self, valid_schema_yaml):
+        """schema_yaml 保留为兼容别名（一个过渡版本），旧调用不破坏"""
+        out = validate_schema(schema_yaml=valid_schema_yaml)
+        assert "校验通过" in out
+
+    def test_both_params_rejected(self, valid_schema_yaml):
+        """同时传 schema 和 schema_yaml 属于歧义调用，应错误回流而非静默取一
+        （MCP 工具契约：错误以文案回流，不抛异常打断会话）"""
+        out = validate_schema(schema=valid_schema_yaml, schema_yaml=valid_schema_yaml)
+        assert "歧义" in out
+        assert "schema" in out
+
+    def test_missing_params_rejected(self):
+        """两个参数都缺时明确提示，不静默返回空校验"""
+        out = validate_schema()
+        assert "缺少参数" in out
+
     def test_invalid_returns_error_list(self):
         yaml_text = """entities:
   - name: Person
