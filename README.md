@@ -2,6 +2,8 @@
 
 <!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
 
+<p align="right">English | <a href="README.zh-CN.md">简体中文</a></p>
+
 **Neo4j Knowledge Graph MCP Server for AI Agents** — zero-LLM-config tool server that turns PDFs, Word, Excel and plain text into a Neo4j knowledge graph.
 
 <p align="center">
@@ -19,6 +21,12 @@
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT"/>
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="neo4j-kg-mcp — documents in, knowledge graph out (pixel 3D demo)" width="720">
+  <br/>
+  <sub>🖱️ <a href="https://happy-momo.github.io/neo4j-kg-mcp/">Interactive 3D demo</a> — drag to orbit</sub>
 </p>
 
 ---
@@ -61,18 +69,36 @@ It is the missing **graph construction** block for the MCP ecosystem:
 
 ## Quick demo
 
+Tell your agent one sentence:
+
 ```
-User:  Ingest docs/product-report.pdf using this schema
- 1. Agent drafts a Schema → validate_schema → fixes per error list → passes
- 2. start_extraction(document={path|text}, schema=final)
+Ingest docs/design.pdf using the "software architecture" template, then show graph stats
+```
+
+The agent completes the loop in conversation:
+
+```
+ 1. start_extraction(document={...}, schema={"template": "software-architecture"})
       ← {job_id, total_chunks, chunk_text, instructions}
- 3. Agent reads the chunk, produces triples → submit_triples
-      ← {accepted, rejected:[{triple, reason}], next_chunk}
- 4. …loop until done…
- 5. get_job_status → summary; query_graph → verify in Neo4j
+ 2. Agent reads chunk_text, produces triples → submit_triples
+      ← {accepted, rejected:[{triple, reason}], next_chunk}   ← next chunk rides on the submit response
+ 3. …loop until chunks_remaining is 0…
+ 4. get_graph_stats to verify scale; query_graph to inspect in Neo4j
 ```
 
 You can interrupt at any block and redirect the agent ("normalize company names"), effective from the next chunk.
+
+**Fastest path**: don't want to write a schema? Pass `schema={"template": "<name>"}` to
+use a built-in template directly (10 domains available via `list_schema_templates`),
+skipping the draft-and-validate step.
+
+The `document` parameter takes three forms:
+
+```json
+{"type": "path",   "path": "/docs/report.pdf", "name": "report.pdf"}
+{"type": "text",   "content": "inline text…",   "name": "note.txt"}
+{"type": "folder", "path": "/docs/batch/",      "name": "docs"}
+```
 
 ---
 
@@ -85,15 +111,46 @@ You can interrupt at any block and redirect the agent ("normalize company names"
 
 ### 1. Install
 
+Published on [PyPI](https://pypi.org/project/neo4j-kg-mcp/) — no need to clone:
+
 ```bash
-pip install -e neo4j-kg-mcp
-# or
-pip install -r requirements.txt
+# Use directly in Claude Code / Cursor (recommended, nothing to install)
+uvx neo4j-kg-mcp
+
+# Or install into your environment (includes console script)
+pip install neo4j-kg-mcp
+neo4j-kg-mcp   # equivalent to python -m kg_mcp.server
+```
+
+For development from source:
+
+```bash
+git clone https://github.com/happy-momo/neo4j-kg-mcp
+cd neo4j-kg-mcp
+pip install -e .
 ```
 
 ### 2. Claude Code / Cursor (stdio)
 
-Add this to your `.mcp.json`:
+Add this to your `.mcp.json` (uvx version, recommended):
+
+```json
+{
+  "mcpServers": {
+    "neo4j-kg-mcp": {
+      "command": "uvx",
+      "args": ["neo4j-kg-mcp"],
+      "env": {
+        "NEO4J_URI": "bolt://localhost:7687",
+        "NEO4J_USER": "neo4j",
+        "NEO4J_PASSWORD": "your_password"
+      }
+    }
+  }
+}
+```
+
+Or the pip-installed module form:
 
 ```json
 {
@@ -277,6 +334,17 @@ the document hash, chunk index, evidence quote and offsets on Neo4j relationship
 properties. A quote that is not present in the submitted chunk is rejected as
 `semantic_rejected`.
 
+**Triples without evidence are stored as `statement_type=unverified` with
+`confidence=0`** — still written to the graph (no silent data loss), but queryable
+as a separate layer. Provenance-aware consumers can filter:
+
+```cypher
+// verified facts only
+MATCH ()-[r]->() WHERE r.statement_type = 'explicit' RETURN r
+// everything, unverified flagged
+MATCH ()-[r]->() RETURN r.statement_type, count(*)
+```
+
 ### Entity disambiguation loop
 
 Entity resolution combines three layers: string normalization (whitespace/case),
@@ -319,6 +387,31 @@ existing entity directly (alias absorbed, no adjudication round-trip); 0.80–0.
 feeds the suspect flow for adjudication. `known_entities` responses carry existing
 entities' embedding vectors so later chunks can compare in the same vector space.
 Omitting the field keeps behavior identical to the string-only channel.
+
+### Extraction density expectations
+
+Graph density is determined by the **host agent's model** (the server ships no LLM). Reasonable expectations:
+
+- 5–15 triples per ~2000-char chunk is a normal range; if you see less, the model is being
+  conservative — give clearer instructions in conversation ("every hyperparameter, script and
+  API endpoint goes into the graph")
+- Tutorial/code-heavy documents have lower extractable density than narrative documents
+  (line-by-line code content typically yields no triples under a tutorial ontology) — a finer
+  ontology (scripts, config keys, API endpoints as entity types) raises density significantly
+- You get out what you submit: `get_graph_stats` verifies scale in one call;
+  `tests/eval_harness.py` scores your agent's P/R/F1 against the golden document
+
+## Known limitations
+
+Current boundaries, stated honestly (rationale in [docs/architecture.md](docs/architecture.md)):
+
+- **Relationship names are globally unique**: a schema relationship name is a Cypher
+  relationship type; same name with different endpoints is rejected — use distinct names
+  (`investsIn` / `capitalInjectionInto`)
+- **Tiny documents** (below the min-chunk threshold) are silently merged into a single chunk
+- **Undeclared properties**: node properties not declared in the ontology's `properties`
+  are lost on some write paths
+- **Tool response language**: currently Chinese (i18n on the roadmap)
 
 ---
 

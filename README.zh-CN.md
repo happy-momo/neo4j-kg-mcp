@@ -2,6 +2,8 @@
 
 <!-- mcp-name: io.github.happy-momo/neo4j-kg-mcp -->
 
+<p align="right"><a href="README.md">English</a> | 简体中文</p>
+
 **Neo4j 知识图谱 MCP 服务器 · 面向 AI Agent** —— 零 LLM 配置，把 PDF、Word、Excel 和纯文本直接变成 Neo4j 知识图谱。
 
 <p align="center">
@@ -20,6 +22,12 @@
   <img src="https://img.shields.io/badge/Neo4j-5.x-4581C3?style=flat-square&logo=neo4j" alt="Neo4j 5.x"/>
   <img src="https://img.shields.io/badge/MCP-server-F9AB00?style=flat-square" alt="MCP Server"/>
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT"/>
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="neo4j-kg-mcp — 文档进，知识图谱出（像素 3D 演示）" width="720">
+  <br/>
+  <sub>🖱️ <a href="https://happy-momo.github.io/neo4j-kg-mcp/">交互式 3D 演示</a> — 可拖拽环绕</sub>
 </p>
 
 ---
@@ -43,7 +51,7 @@
 
 | 特性 | 说明 |
 |------|------|
-| 🔌 **MCP 原生** | 12 个工具、4 个资源、1 个 prompt；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
+| 🔌 **MCP 原生** | 16 个工具、4 个资源、1 个 prompt；stdio（Claude Code、Cursor）或 Streamable HTTP（WorkBuddy、Dify、n8n、自定义 Agent）双端可用 |
 | 🤖 **Agent = 引擎** | 无内置 LLM、无 API Key —— 抽取质量跟随你平台的模型水平 |
 | 📚 **多格式文档** | PDF、DOCX/DOC、XLSX/XLS、TXT —— 单文件、文件夹批量、内联文本三种方式 |
 | 📝 **本体（Schema）管理** | 10 个开箱即用领域模板（人员组织/供应链/学术/医疗/电商/金融/威胁情报/生物/架构/影视）+ 自定义 YAML；`validate_schema` 返回结构化错误清单，Agent 可迭代修正 |
@@ -57,18 +65,35 @@
 
 ## 快速体验
 
+对 Agent 说一句话即可，例如：
+
 ```
-用户：用这个 schema 把 docs/product-report.pdf 入库
- 1. Agent 起草 Schema → validate_schema → 按错误清单修正 → 通过
- 2. start_extraction(document={path|text}, schema=定稿)
+用「软件系统架构」模板把 docs/design.pdf 入库，然后给我看图谱统计
+```
+
+Agent 会在对话循环里自动完成：
+
+```
+ 1. start_extraction(document={...}, schema={"template": "软件系统架构"})
       ← {job_id, total_chunks, chunk_text, instructions}
- 3. Agent 读块产出三元组 → submit_triples
-      ← {accepted, rejected:[{triple, reason}], next_chunk}
- 4. ……循环直到完成……
- 5. get_job_status 汇总；query_graph 在 Neo4j 中验证
+ 2. Agent 读 chunk_text 产出三元组 → submit_triples
+      ← {accepted, rejected:[{triple, reason}], next_chunk}   ← 下一块随提交响应返回
+ 3. ……循环直到 chunks_remaining 为 0……
+ 4. get_graph_stats 验证入库规模；query_graph 在 Neo4j 中细查
 ```
 
 随时可打断并给 Agent 新指令（如"公司名统一用全称"），从下一块起立即生效。
+
+**最小上手路径**：不想写 Schema？`schema={"template": "模板名"}` 直接引用内置
+模板（10 个领域可选，见 `list_schema_templates`），跳过草拟和校验环节。
+
+`document` 参数的三种取值：
+
+```json
+{"type": "path",   "path": "/docs/report.pdf", "name": "report.pdf"}
+{"type": "text",   "content": "内联文本……",       "name": "note.txt"}
+{"type": "folder", "path": "/docs/batch/",        "name": "docs"}
+```
 
 ---
 
@@ -81,15 +106,46 @@
 
 ### 1. 安装
 
+已上架 [PyPI](https://pypi.org/project/neo4j-kg-mcp/)，无需克隆仓库：
+
 ```bash
-pip install -e neo4j-kg-mcp
-# 或
-pip install -r requirements.txt
+# Claude Code / Cursor 直接可用（推荐，无需手动安装）
+uvx neo4j-kg-mcp
+
+# 或安装到环境（含 console script）
+pip install neo4j-kg-mcp
+neo4j-kg-mcp   # 等价于 python -m kg_mcp.server
+```
+
+从源码开发：
+
+```bash
+git clone https://github.com/happy-momo/neo4j-kg-mcp
+cd neo4j-kg-mcp
+pip install -e .
 ```
 
 ### 2. Claude Code / Cursor（stdio）
 
-在 `.mcp.json` 中添加：
+在 `.mcp.json` 中添加（uvx 版，推荐）：
+
+```json
+{
+  "mcpServers": {
+    "neo4j-kg-mcp": {
+      "command": "uvx",
+      "args": ["neo4j-kg-mcp"],
+      "env": {
+        "NEO4J_URI": "bolt://localhost:7687",
+        "NEO4J_USER": "neo4j",
+        "NEO4J_PASSWORD": "your_password"
+      }
+    }
+  }
+}
+```
+
+或用 pip 安装后的模块形式：
 
 ```json
 {
@@ -182,22 +238,26 @@ HTTP 集成均支持自定义请求头）。
 
 ---
 
-## 工具清单（12 个）
+## 工具清单（16 个）
 
 | 工具 | 作用 |
 |------|------|
 | `configure_neo4j` | 设置并测试 Neo4j 连接 |
 | `list_schema_templates` | 列出内置本体模板摘要（完整 YAML 用 get_schema_template）。内置 10 个领域模板：人员组织关系、产品供应链、学术论文引用、医疗健康知识、电商零售、金融投资、网络安全威胁情报、生物分子通路、软件系统架构、影视作品 |
 | `get_schema_template` | 按名获取内置模板的完整 YAML |
-| `validate_schema` | 校验本体 YAML，返回结构化错误清单供 Agent 迭代 |
+| `validate_schema` | 校验本体 YAML（参数 `schema`），返回结构化错误清单供 Agent 迭代 |
 | `start_extraction` | 解析文档、分块，返回第 0 块 + 抽取指令 |
 | `submit_triples` | 校验并写入某一块的三元组，返回下一块 + 消歧候选 |
+| `submit_triples_batch` | **批量提交**：一次往返最多 10 块，单条失败隔离——大文档对话轮次与 token 消耗大幅下降 |
 | `resubmit_triples` | 重提被拒/修正后的三元组：重新校验写入，不移动块进度 |
+| `get_job_status` | 查询任务进度（含未裁决消歧数） |
+| `list_jobs` | 列出全部任务摘要（找回 job_id） |
+| `delete_job` | 删除任务进度（HTTP 暴露模式下禁用；不删图数据） |
+| `get_graph_stats` | 图谱统计：节点/关系按类型计数，一行验证入库效果 |
+| `resume_extraction` | 从一个任务的首个未完成块续跑 |
 | `confirm_entities` | 消歧裁决：确认 suspect 实体"确是不同实体"（不再回流） |
 | `merge_entities` | 消歧裁决：把 source 实体确定性合并进 target 实体 |
-| `get_job_status` | 查询任务进度 |
-| `resume_extraction` | 从一个任务的首个未完成块续跑 |
-| `query_graph` | 只读 Cypher 查询（白名单：MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* 系统调用，LIMIT 强制夹紧） |
+| `query_graph` | 只读 Cypher 查询（白名单：MATCH/OPTIONAL/WITH/RETURN/UNWIND + db.* 系统调用，LIMIT 强制夹紧，`limit` 参数 1-1000） |
 
 ### MCP Resources 与 Prompts
 
@@ -231,6 +291,21 @@ entities:
 relationships:
   - {head: Person, relation: worksAt, tail: Company}
   - {head: Person, relation: develops, tail: Product}
+```
+
+### 证据溯源与可信分层
+
+三元组可携带 `evidence_quote`（引文会做块内定位校验，不在块内的主张被
+`semantic_rejected` 拒收），引文与文档哈希、块索引一并写入关系属性。
+
+**未携带证据的三元组入库时打 `statement_type=unverified`、`confidence=0`**——
+仍然写入图谱（无静默丢失），但作为独立层可查询，溯源敏感的下游可过滤：
+
+```cypher
+// 只取有据可查的事实
+MATCH ()-[r]->() WHERE r.statement_type = 'explicit' RETURN r
+// 全量统计，未验证部分打标
+MATCH ()-[r]->() RETURN r.statement_type, count(*)
 ```
 
 ### 实体消歧闭环
@@ -268,6 +343,28 @@ mention 建立的主名。
 并收编别名（不回流裁决）；0.80–0.92 并入 suspect 候选回流裁决。响应的 `known_entities`
 会带出已有实体的 embedding 向量，Agent 后续块可直接在同一向量空间比对。不传该字段时行为
 与纯字符串通道完全一致。
+
+### 抽取密度预期
+
+图谱的实体/关系密度由**宿主 Agent 的模型**决定（服务器零 LLM），合理预期：
+
+- 每 ~2000 字块产出 5–15 条三元组是正常区间；低于此说明模型偏保守，可在对话中
+  给出更明确的抽取指令（如"把每个超参数、脚本、API 端点都入图"）
+- 教程/代码密集型文档的可抽取密度天然低于叙事型文档（代码逐行内容在本体下
+  通常无三元组可抽）——用更细的本体（把脚本、配置项、API 端点定义为实体类型）
+  可显著提升密度
+- 提交越多写越多：`get_graph_stats` 一行验证入库规模；`tests/eval_harness.py`
+  可对你的 Agent 跑标准文档做 P/R/F1 量化
+
+## 已知限制
+
+诚实列出当前边界（设计依据见 [docs/architecture.md](docs/architecture.md)）：
+
+- **关系名全局唯一**：Schema 中关系名是 Cypher 关系类型，同名不同端点会被拒，
+  建模时用不同关系名表达（`investsIn` / `capitalInjectionInto`）
+- **极小文档**（< 最小块阈值）静默合并为单块，无提示
+- **非声明属性**：节点上未在本体 `properties` 中声明的属性在部分写入路径会丢失
+- **工具响应语言**：目前为中文（i18n 在路线图中）
 
 ---
 
