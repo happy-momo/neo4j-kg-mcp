@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Changed
+- `validate_schema` 参数名统一为 `schema`（与 `start_extraction` 一致）；
+  `schema_yaml` 保留为兼容别名，两者同传报参数歧义
+- README 修正：中文版工具清单 12→16 补齐 v0.2.2 新工具；
+  安装章节改为 PyPI/uvx/console script；Quick demo 演示 `{"template": ...}` 快捷方式
+  与 `document` 三种取值；新增「抽取密度预期」「已知限制」章节与 unverified
+  可信分层查询说明；双语互链
+- 新增 README 守卫测试（tests/test_readme_consistency.py）：工具表与
+  `@mcp.tool` 注册一致性、工具数声明校验，防止文档漂移再次发生
+
 ## [0.2.2] - 2026-12-12
 
 ### Added

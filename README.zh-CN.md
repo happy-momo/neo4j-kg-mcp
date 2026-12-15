@@ -27,7 +27,6 @@
 <p align="center">
   <img src="assets/demo.gif" alt="neo4j-kg-mcp — 文档进，知识图谱出（像素 3D 演示）" width="720">
   <br/>
-  <sub>🖱️ <a href="https://happy-momo.github.io/neo4j-kg-mcp/">交互式 3D 演示</a> — 可拖拽环绕</sub>
 </p>
 
 ---

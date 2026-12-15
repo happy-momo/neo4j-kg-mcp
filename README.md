@@ -26,7 +26,6 @@
 <p align="center">
   <img src="assets/demo.gif" alt="neo4j-kg-mcp — documents in, knowledge graph out (pixel 3D demo)" width="720">
   <br/>
-  <sub>🖱️ <a href="https://happy-momo.github.io/neo4j-kg-mcp/">Interactive 3D demo</a> — drag to orbit</sub>
 </p>
 
 ---
